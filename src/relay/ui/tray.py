@@ -1,11 +1,9 @@
-"""System tray controller and low-memory QML window teardown manager."""
+"""System tray controller with instant-restore persistent Qt Quick window."""
 from __future__ import annotations
 
-import ctypes
-import gc
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QTimer, QUrl, Qt, Slot
+from PySide6.QtCore import QObject, QTimer, QUrl, Slot
 from PySide6.QtGui import QAction, QBrush, QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
@@ -61,15 +59,6 @@ class TrayManager(QObject):
         self._has_shown_intro = False
         self.window: QQuickWindow | None = None
         self.engine: QQmlApplicationEngine | None = None
-        self.position = None
-
-        self._unload_timer = QTimer(self)
-        self._unload_timer.setSingleShot(True)
-        self._unload_timer.timeout.connect(self.unload_window)
-
-        self._compact_timer = QTimer(self)
-        self._compact_timer.setSingleShot(True)
-        self._compact_timer.timeout.connect(self.compact_memory)
 
         self.tray = QSystemTrayIcon(icon, self)
         self.menu = QMenu()
@@ -139,37 +128,8 @@ class TrayManager(QObject):
         if not isinstance(root, QQuickWindow):
             raise RuntimeError("Qt Quick penceresi oluşturulamadı.")
         self.window = root
-        self.window.setPersistentGraphics(False)
-        self.window.setPersistentSceneGraph(False)
         self.window.setIcon(self.icon)
-        if self.position is not None:
-            self.window.setPosition(self.position)
         self._has_shown_intro = True
-
-    @Slot()
-    def unload_window(self) -> None:
-        if self.window is None or self.window.isVisible():
-            return
-        self.position = self.window.position()
-        self.window.releaseResources()
-        self.window.deleteLater()
-        if self.engine is not None:
-            self.engine.deleteLater()
-        self.window = None
-        self.engine = None
-        self._compact_timer.start(600)
-
-    @Slot()
-    def compact_memory(self) -> None:
-        if self.window is not None:
-            return
-        gc.collect()
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.GetCurrentProcess.restype = ctypes.c_void_p
-        psapi = ctypes.WinDLL("psapi", use_last_error=True)
-        psapi.EmptyWorkingSet.argtypes = [ctypes.c_void_p]
-        psapi.EmptyWorkingSet.restype = ctypes.c_int
-        psapi.EmptyWorkingSet(kernel.GetCurrentProcess())
 
     @Slot()
     def hideWindow(self) -> None:
@@ -178,20 +138,16 @@ class TrayManager(QObject):
         if QSystemTrayIcon.isSystemTrayAvailable():
             self.window.hide()
             self.viewmodel.timer.setInterval(30000)
-            self._unload_timer.start(250)
         else:
             self.window.showMinimized()
 
     @Slot()
     def showWindow(self) -> None:
-        self._unload_timer.stop()
-        self._compact_timer.stop()
         created = self.window is None
         if created:
             self.create_window()
         assert self.window is not None
         self.viewmodel.timer.setInterval(1000)
-        self.viewmodel.poll()
         self.window.showNormal()
         self.window.raise_()
         self.window.requestActivate()
@@ -200,6 +156,7 @@ class TrayManager(QObject):
                 self.window.playOpen()
             except Exception:
                 pass
+        QTimer.singleShot(0, self.viewmodel.poll)
 
     def _on_activated(self, reason) -> None:
         if reason in (
