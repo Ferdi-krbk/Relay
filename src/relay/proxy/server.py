@@ -152,7 +152,9 @@ class ProxyServer:
         self._doh_hosts: set[str] = set()
         self._frag_roots: set[str] = set()
         self._root_frag_strategy: dict[str, str] = {}
+        self._root_frag_ok: dict[str, int] = {}
         self._tunnel_roots: set[str] = set()
+        self._root_tunnel_fallbacks: dict[str, int] = {}
         self._tunnel_host_streaks: dict[str, int] = {}
         self._tunnel_failures = 0
         self._first_tunnel_fail_ts = 0.0
@@ -233,9 +235,12 @@ class ProxyServer:
         if strategy in ("tcp_frag", "tls_record"):
             root = self._root_domain(hostname)
             if root:
-                self._frag_roots.add(root)
+                ok_cnt = self._root_frag_ok.get(root, 0) + 1
+                self._root_frag_ok[root] = ok_cnt
                 self._root_frag_strategy[root] = strategy
-                self._tunnel_roots.discard(root)
+                if ok_cnt >= self._root_tunnel_fallbacks.get(root, 0):
+                    self._frag_roots.add(root)
+                    self._tunnel_roots.discard(root)
 
     def _record_tunnel_host(self, hostname: str) -> None:
         if domain_matches(hostname, STRICT_DIRECT_DOMAINS):
@@ -243,9 +248,20 @@ class ProxyServer:
         root = self._root_domain(hostname)
         streak = self._tunnel_host_streaks.get(hostname, 0) + 1
         self._tunnel_host_streaks[hostname] = streak
+        fail_cnt = 0
+        if root:
+            fail_cnt = self._root_tunnel_fallbacks.get(root, 0) + 1
+            self._root_tunnel_fallbacks[root] = fail_cnt
         if root in self._frag_roots:
-            # Fragmentation is proven to work on this root domain on this network;
-            # never poison sibling subdomains, and require 2 consecutive failures on this exact host.
+            # If a firewall partially/probabilistically drops fragmentation on this root
+            # (3+ tunnel fallbacks outnumbering frag successes), demote the root to tunnel
+            # so sibling subdomains stop paying repeated timeouts.
+            if fail_cnt >= 3 and fail_cnt > self._root_frag_ok.get(root, 0):
+                self._frag_roots.discard(root)
+                self._root_frag_strategy.pop(root, None)
+                self._tunnel_roots.add(root)
+                self.strategies.set(hostname, "tunnel", persist=False)
+                return
             if streak >= 2:
                 self.strategies.set(hostname, "tunnel", persist=False)
             return
@@ -388,7 +404,9 @@ class ProxyServer:
         self._doh_hosts.clear()
         self._frag_roots.clear()
         self._root_frag_strategy.clear()
+        self._root_frag_ok.clear()
         self._tunnel_roots.clear()
+        self._root_tunnel_fallbacks.clear()
         self._tunnel_host_streaks.clear()
         self.resolver.flush()
 
@@ -871,9 +889,9 @@ class ProxyServer:
                                     prefer_tls_records=self.prefer_tls_records,
                                     race_both=self.race_both,
                                     force_fragment=force_frag,
-                                    hello_timeout=hello_timeout,
+                                    hello_timeout=min(hello_timeout, 1.0),
                                     tunnel_connect=tunnel_cb,
-                                    tunnel_delay=adaptive_tunnel_delay,
+                                    tunnel_delay=0.15 if tunnel_cb is not None else None,
                                 )
                                 if u_strat == "tunnel":
                                     self._tunnel_failures = 0
