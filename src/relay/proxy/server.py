@@ -210,21 +210,22 @@ class ProxyServer:
             return True
         if self.mode == NetworkMode.STRICT and not domain_matches(hostname, STRICT_DIRECT_DOMAINS):
             return True
-        # Strict campus/Eduroam shortcut ONLY when ZERO fragmentation handshakes have
-        # succeeded on the current network (`len(self._frag_roots) == 0`). On home ISPs
-        # where TCP/TLS fragmentation works at full line speed, NEVER blanket-force domains
-        # into the slower MASQUE tunnel.
-        if len(self._frag_roots) == 0 and self._tunnel_roots:
-            if domain_matches(hostname, STRICT_DIRECT_DOMAINS):
-                return False
-            if self._root_domain(hostname) in self._tunnel_roots:
-                return True
-            if (
-                len(self._tunnel_roots) >= 2
-                and self.mode == NetworkMode.AUTO
-                and domain_matches(hostname, self.force_fragment_domains)
-            ):
-                return True
+        if domain_matches(hostname, STRICT_DIRECT_DOMAINS):
+            return False
+        root = self._root_domain(hostname)
+        # Per-root tunnel learning: if a specific root domain failed all non-tunnel paths
+        # and has NEVER succeeded via fragmentation on this network, route its subdomains
+        # straight to MASQUE even if other roots (e.g. discord.com) work via TCP fragmentation.
+        if root and root in self._tunnel_roots and root not in self._frag_roots:
+            return True
+        # Global strict campus shortcut ONLY when ZERO fragmentation has succeeded anywhere.
+        if (
+            len(self._frag_roots) == 0
+            and len(self._tunnel_roots) >= 2
+            and self.mode == NetworkMode.AUTO
+            and domain_matches(hostname, self.force_fragment_domains)
+        ):
+            return True
         return False
 
     def _record_frag_host(self, hostname: str, strategy: str) -> None:
@@ -249,7 +250,7 @@ class ProxyServer:
                 self.strategies.set(hostname, "tunnel", persist=False)
             return
         self.strategies.set(hostname, "tunnel", persist=False)
-        if root and len(self._frag_roots) == 0:
+        if root:
             self._tunnel_roots.add(root)
 
     @staticmethod
@@ -300,14 +301,11 @@ class ProxyServer:
         if not any(isinstance(ip, str) and ip for ip in ips):
             return
         results = await asyncio.gather(*(self._probe_single_frag_host(h) for h in probe_hosts), return_exceptions=True)
-        any_succeeded = False
         for host, res in zip(probe_hosts, results):
             if isinstance(res, str) and res in ("direct", "tcp_frag", "tls_record"):
-                any_succeeded = True
                 self._record_frag_host(host, res)
                 self.strategies.set(host, res, persist=(res != "direct"))
-        if not any_succeeded and len(self._frag_roots) == 0:
-            for host in probe_hosts:
+            else:
                 self._record_tunnel_host(host)
 
     async def _prewarm_tunnel(self) -> None:
@@ -369,8 +367,14 @@ class ProxyServer:
     async def _open_tunnel(self, hostname: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         if self.tunnel_port is None:
             raise ConnectionError("Tunnel fallback is not active")
+        target = hostname
+        if self.resolver.enabled:
+            with contextlib.suppress(Exception):
+                resolved = await self.resolver.resolve(hostname)
+                if resolved:
+                    target = resolved
         try:
-            res = await open_socks5_upstream(self.tunnel_host, self.tunnel_port, hostname, port, timeout=9.0)
+            res = await open_socks5_upstream(self.tunnel_host, self.tunnel_port, target, port, timeout=9.0)
             self._tunnel_failures = 0
             self._first_tunnel_fail_ts = 0.0
             return res
@@ -763,7 +767,7 @@ class ProxyServer:
                     self.strategies.invalidate(hostname)
                     cached = None
 
-            connect_timeout = (1.5 if len(self._frag_roots) == 0 else 3.0) if self.tunnel_port is not None else 8.0
+            connect_timeout = 2.0 if self.tunnel_port is not None else 8.0
             if not via_tunnel:
                 # Smart DNS: Normal unblocked hosts use instant system DNS (local CDN edge);
                 # DoH is used upfront only for forced domains or hosts that previously needed DoH.

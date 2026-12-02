@@ -435,3 +435,42 @@ def test_eduroam_auto_probe_enables_zero_wait_tunnel_and_roam_home_recovers(monk
         proxy.resolver.close()
 
     asyncio.run(_run())
+
+
+def test_mixed_policy_network_learns_tunnel_per_root_without_affecting_working_roots(monkeypatch):
+    """On networks where one root works via TCP frag (e.g. discord.com) while another root
+    is IP-blocked (e.g. roblox.com), per-root tunnel learning routes only the blocked root
+    straight to MASQUE without forcing working roots into tunnel."""
+
+    async def _run():
+        proxy = ProxyServer(
+            port=0,
+            mode=NetworkMode.AUTO,
+            doh_enabled=True,
+            prewarm_doh=True,
+            tunnel_port=11894,
+            force_fragment_domains=("discord.com", "roblox.com", "wattpad.com"),
+        )
+
+        async def _fake_resolve(host: str):
+            return "128.116.13.3"
+
+        async def _mixed_probe(host: str):
+            return "tcp_frag" if host == "discord.com" else None
+
+        monkeypatch.setattr(proxy.resolver, "resolve", _fake_resolve)
+        monkeypatch.setattr(proxy, "_probe_single_frag_host", _mixed_probe)
+        await proxy._probe_network_profile()
+
+        assert "discord.com" in proxy._frag_roots
+        assert "roblox.com" in proxy._tunnel_roots
+        # Blocked root subdomains go straight to tunnel (0ms wait)
+        assert proxy._should_use_tunnel_directly("cdn.foundation.roblox.com", None) is True
+        assert proxy._should_use_tunnel_directly("usermoderation.roblox.com", None) is True
+        # Working roots and unrelated roots stay off tunnel!
+        assert proxy._should_use_tunnel_directly("discord.com", None) is False
+        assert proxy._should_use_tunnel_directly("www.wattpad.com", None) is False
+        assert proxy._should_use_tunnel_directly("images.rbxcdn.com", None) is False
+        proxy.resolver.close()
+
+    asyncio.run(_run())
