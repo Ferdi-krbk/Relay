@@ -81,16 +81,24 @@ class TrayManager(QObject):
         quit_stop.triggered.connect(self._disconnect_and_quit)
         self.menu.addAction(quit_stop)
 
+        last_tray_state: list[tuple[bool, bool, bool] | None] = [None]
+
         def _sync_menu() -> None:
             busy = viewmodel.busy
+            connected = viewmodel.connected
+            has_error = bool(viewmodel.error)
+            state = (busy, connected, has_error)
+            if state == last_tray_state[0]:
+                return
+            last_tray_state[0] = state
             self._toggle_action.setEnabled(not busy)
-            self._toggle_action.setText("Bağlantıyı Kes" if viewmodel.connected else "Bağlan")
+            self._toggle_action.setText("Bağlantıyı Kes" if connected else "Bağlan")
             quit_keep.setEnabled(not busy)
             quit_stop.setEnabled(not busy)
-            if viewmodel.error:
+            if has_error:
                 self.tray.setIcon(self._icon_error)
                 state_txt = "Hata"
-            elif viewmodel.connected:
+            elif connected:
                 self.tray.setIcon(self._icon_connected)
                 state_txt = "Bağlı"
             else:

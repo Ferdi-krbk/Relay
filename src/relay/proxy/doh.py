@@ -22,13 +22,8 @@ DOH_ENDPOINTS: tuple[tuple[str, int, str, str], ...] = (
 
 DEFAULT_PREWARM_HOSTS: tuple[str, ...] = (
     "discord.com",
-    "cdn.discordapp.com",
-    "gateway.discord.gg",
     "www.roblox.com",
-    "tr.rbxcdn.com",
-    "assetdelivery.roblox.com",
     "www.wattpad.com",
-    "pastebin.com",
 )
 
 
@@ -47,7 +42,7 @@ class DoHResolver:
         self,
         enabled: bool = True,
         timeout: float = 1.8,
-        max_pool: int = 6,
+        max_pool: int = 8,
         max_entries: int = 4096,
     ):
         self.enabled = enabled
@@ -56,7 +51,8 @@ class DoHResolver:
         self.max_entries = max_entries
         self._cache: dict[str, tuple[str | None, float]] = {}
         self._inflight: dict[str, asyncio.Task[str | None]] = {}
-        self._pool: list[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = []
+        self._pool: list[tuple[asyncio.StreamReader, asyncio.StreamWriter, float]] = []
+        self._pool_max_idle: float = 20.0
         self._ssl_context = ssl.create_default_context()
         self._consecutive_failures = 0
         self._backoff_until = 0.0
@@ -83,16 +79,22 @@ class DoHResolver:
         self._backoff_until = 0.0
         self.close()
 
-    async def prewarm(self, hosts: Iterable[str] = DEFAULT_PREWARM_HOSTS) -> None:
-        """Warm the primary Keep-Alive TLS pipe and hot blocked domain records."""
+    async def prewarm(self, hosts: Iterable[str] = DEFAULT_PREWARM_HOSTS, pool_size: int = 4) -> None:
+        """Pre-warm a pool of Keep-Alive TLS connections to 1.1.1.1 so ANY domain resolves in ~30 ms."""
         if not self.enabled:
             return
+        needed = max(0, min(pool_size, self.max_pool) - len(self._pool))
+        if needed > 0:
+            async def _open_warm_slot() -> None:
+                with contextlib.suppress(Exception):
+                    r, w, _ = await self._borrow_primary(fresh=True)
+                    self._return_primary(r, w)
+
+            await asyncio.gather(*(_open_warm_slot() for _ in range(needed)), return_exceptions=True)
         host_list = list(hosts)
-        if not host_list:
-            return
-        with contextlib.suppress(Exception):
-            await self.resolve(host_list[0])
-            await asyncio.gather(*(self.resolve(h) for h in host_list[1:]), return_exceptions=True)
+        if host_list:
+            with contextlib.suppress(Exception):
+                await asyncio.gather(*(self.resolve(h) for h in host_list), return_exceptions=True)
 
     async def resolve(self, hostname: str) -> str | None:
         if not self.enabled or is_ip_literal(hostname) or "." not in hostname:
@@ -151,21 +153,31 @@ class DoHResolver:
                 task.cancel()
         self._inflight.clear()
         while self._pool:
-            _, writer = self._pool.pop()
+            _, writer, _ = self._pool.pop()
             abort_writer(writer)
 
     def _record_failure(self) -> None:
         self._consecutive_failures += 1
         if self._consecutive_failures >= 3:
-            self._backoff_until = time.monotonic() + 60.0
+            self._backoff_until = time.monotonic() + 10.0
         self.fallbacks += 1
 
-    async def _borrow_primary(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-        while self._pool:
-            reader, writer = self._pool.pop()
-            if not writer.is_closing() and not reader.at_eof():
-                return reader, writer
-            writer.close()
+    async def _borrow_primary(
+        self,
+        *,
+        fresh: bool = False,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, bool]:
+        if not fresh:
+            now = time.monotonic()
+            while self._pool:
+                reader, writer, returned_at = self._pool.pop()
+                if (
+                    (now - returned_at) <= self._pool_max_idle
+                    and not writer.is_closing()
+                    and not reader.at_eof()
+                ):
+                    return reader, writer, True
+                abort_writer(writer)
         server_ip, server_port, sni_host, _ = DOH_ENDPOINTS[0]
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(
@@ -180,16 +192,22 @@ class DoHResolver:
         if sock is not None:
             with contextlib.suppress(OSError):
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        return reader, writer
+        return reader, writer, False
 
     def _return_primary(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         if len(self._pool) < self.max_pool and not writer.is_closing() and not reader.at_eof():
-            self._pool.append((reader, writer))
+            self._pool.append((reader, writer, time.monotonic()))
         else:
-            writer.close()
+            abort_writer(writer)
 
-    async def _read_http_body(self, reader: asyncio.StreamReader) -> tuple[bytes, bool, int]:
-        header_bytes = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=self.timeout)
+    async def _read_http_body(
+        self,
+        reader: asyncio.StreamReader,
+        *,
+        read_timeout: float | None = None,
+    ) -> tuple[bytes, bool, int]:
+        t = self.timeout if read_timeout is None else read_timeout
+        header_bytes = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=t)
         first_line = header_bytes.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
         parts = first_line.split(" ", 2)
         status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
@@ -198,13 +216,13 @@ class DoHResolver:
         if b"transfer-encoding: chunked" in headers_lower:
             out = bytearray()
             while True:
-                line = await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=self.timeout)
+                line = await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=t)
                 size = int(line.split(b";", 1)[0].strip(), 16)
                 if size == 0:
-                    await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=self.timeout)
+                    await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=t)
                     break
-                out.extend(await asyncio.wait_for(reader.readexactly(size), timeout=self.timeout))
-                await asyncio.wait_for(reader.readexactly(2), timeout=self.timeout)
+                out.extend(await asyncio.wait_for(reader.readexactly(size), timeout=t))
+                await asyncio.wait_for(reader.readexactly(2), timeout=t)
             return bytes(out), keep_alive, status_code
         content_length = 0
         for line in header_bytes.split(b"\r\n")[1:]:
@@ -212,9 +230,9 @@ class DoHResolver:
                 content_length = int(line.split(b":", 1)[1].strip())
                 break
         if content_length > 0:
-            body = await asyncio.wait_for(reader.readexactly(content_length), timeout=self.timeout)
+            body = await asyncio.wait_for(reader.readexactly(content_length), timeout=t)
             return body, keep_alive, status_code
-        body = await asyncio.wait_for(reader.read(16384), timeout=self.timeout)
+        body = await asyncio.wait_for(reader.read(16384), timeout=t)
         return body, False, status_code
 
     @staticmethod
@@ -231,75 +249,106 @@ class DoHResolver:
         # Valid DNS response with no A record (e.g. Status=3 NXDOMAIN or IPv6-only NODATA).
         return None, 60, True
 
+    async def _query_endpoint_once(
+        self,
+        endpoint: tuple[str, int, str, str],
+        encoded: str,
+        timeout: float,
+    ) -> tuple[str | None, int, bool]:
+        server_ip, server_port, sni_host, path_tpl = endpoint
+        writer = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(
+                    server_ip,
+                    server_port,
+                    ssl=self._ssl_context,
+                    server_hostname=sni_host,
+                ),
+                timeout=timeout,
+            )
+            path = path_tpl.format(name=encoded)
+            req = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {sni_host}\r\n"
+                f"Accept: application/dns-json\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            writer.write(req)
+            await writer.drain()
+            body, _, status_code = await self._read_http_body(reader, read_timeout=timeout)
+            if status_code != 200:
+                return None, 0, False
+            return self._extract_a_record(body)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None, 0, False
+        finally:
+            if writer is not None:
+                abort_writer(writer)
+
     async def _query_doh(self, hostname: str) -> tuple[str | None, int, bool]:
         encoded = quote(hostname, safe=".-")
         _, _, primary_sni, primary_tpl = DOH_ENDPOINTS[0]
 
-        for _ in range(2):
-            writer = None
-            try:
-                reader, writer = await self._borrow_primary()
-                path = primary_tpl.format(name=encoded)
-                req = (
-                    f"GET {path} HTTP/1.1\r\n"
-                    f"Host: {primary_sni}\r\n"
-                    f"Accept: application/dns-json\r\n"
-                    f"Connection: keep-alive\r\n\r\n"
-                ).encode("ascii")
-                writer.write(req)
-                await writer.drain()
-                body, keep_alive, status_code = await self._read_http_body(reader)
-                if keep_alive and status_code == 200:
-                    self._return_primary(reader, writer)
-                else:
-                    writer.close()
-                if status_code != 200:
-                    continue
+        # 1. Fast path: pooled 1.1.1.1 Keep-Alive connection
+        writer = None
+        try:
+            reader, writer, reused = await self._borrow_primary(fresh=False)
+            path = primary_tpl.format(name=encoded)
+            req = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {primary_sni}\r\n"
+                f"Accept: application/dns-json\r\n"
+                f"Connection: keep-alive\r\n\r\n"
+            ).encode("ascii")
+            writer.write(req)
+            await writer.drain()
+            body, keep_alive, status_code = await self._read_http_body(
+                reader,
+                read_timeout=(min(self.timeout, 0.25) if reused else min(self.timeout, 0.9)),
+            )
+            if keep_alive and status_code == 200:
+                self._return_primary(reader, writer)
+            else:
+                abort_writer(writer)
+            if status_code == 200:
                 ip, ttl, valid = self._extract_a_record(body)
                 if valid:
                     return ip, ttl, True
-                break
-            except asyncio.CancelledError:
-                if writer is not None:
-                    abort_writer(writer)
-                raise
-            except Exception:
-                if writer is not None:
-                    abort_writer(writer)
-                continue
+        except asyncio.CancelledError:
+            if writer is not None:
+                abort_writer(writer)
+            raise
+        except Exception:
+            if writer is not None:
+                abort_writer(writer)
 
-        for server_ip, server_port, sni_host, path_tpl in DOH_ENDPOINTS[1:]:
-            writer = None
-            try:
-                reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(
-                        server_ip,
-                        server_port,
-                        ssl=self._ssl_context,
-                        server_hostname=sni_host,
-                    ),
-                    timeout=self.timeout,
-                )
-                path = path_tpl.format(name=encoded)
-                req = (
-                    f"GET {path} HTTP/1.1\r\n"
-                    f"Host: {sni_host}\r\n"
-                    f"Accept: application/dns-json\r\n"
-                    f"Connection: close\r\n\r\n"
-                ).encode("ascii")
-                writer.write(req)
-                await writer.drain()
-                body, _, status_code = await self._read_http_body(reader)
-                if status_code != 200:
-                    continue
-                ip, ttl, valid = self._extract_a_record(body)
-                if valid:
-                    return ip, ttl, True
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                continue
-            finally:
-                if writer is not None:
-                    abort_writer(writer)
+        # 2. Parallel fallback race across 1.1.1.1 (fresh) and 8.8.8.8 (instead of 7s sequential timeouts)
+        race_timeout = min(self.timeout, 1.2)
+        tasks = [
+            asyncio.create_task(self._query_endpoint_once(ep, encoded, race_timeout))
+            for ep in DOH_ENDPOINTS[:2]
+        ]
+        try:
+            pending = set(tasks)
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for t in done:
+                    if t.cancelled() or t.exception() is not None:
+                        continue
+                    ip, ttl, valid = t.result()
+                    if valid:
+                        return ip, ttl, True
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            with contextlib.suppress(BaseException):
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        # 3. Last-resort fallback: 9.9.9.9
+        if len(DOH_ENDPOINTS) > 2:
+            return await self._query_endpoint_once(DOH_ENDPOINTS[2], encoded, race_timeout)
         return None, 0, False

@@ -24,12 +24,23 @@ class StrategyCache:
         ttl_seconds: float = 900.0,
         max_entries: int = 2048,
         persist_path: Path | None = None,
+        network_id: str = "",
     ):
         self.ttl_seconds = ttl_seconds
         self.max_entries = max_entries
         self.persist_path = persist_path
+        self.network_id = network_id
         self._entries: dict[str, tuple[str, float]] = {}
         self._persisted: dict[str, tuple[str, float]] = {}
+        if self.persist_path is not None:
+            self.load_persisted()
+
+    def set_network_id(self, network_id: str) -> None:
+        if network_id == self.network_id:
+            return
+        self.network_id = network_id
+        self._entries.clear()
+        self._persisted.clear()
         if self.persist_path is not None:
             self.load_persisted()
 
@@ -83,9 +94,21 @@ class StrategyCache:
             raw = json.loads(self.persist_path.read_text(encoding="utf-8-sig"))
             if not isinstance(raw, dict):
                 return
+            # Network-fingerprinted schema: {"network_id": "...", "entries": {...}}
+            # If the saved network_id doesn't match the current network (e.g. Home -> Eduroam),
+            # skip loading stale strategies from another ISP.
+            if "entries" in raw and isinstance(raw["entries"], dict):
+                saved_net = str(raw.get("network_id") or "")
+                if self.network_id and saved_net and saved_net != self.network_id:
+                    return
+                items = raw["entries"]
+            else:
+                if self.network_id:
+                    return
+                items = raw
             now_wall = time.time()
             now_mono = time.monotonic()
-            for host, item in raw.items():
+            for host, item in items.items():
                 if not isinstance(host, str) or not isinstance(item, dict):
                     continue
                 strat = item.get("strategy")
@@ -105,10 +128,11 @@ class StrategyCache:
             for host, (strat, exp) in self._persisted.items()
             if exp > now_wall and strat in ("tcp_frag", "tls_record")
         }
+        payload = {"network_id": self.network_id, "entries": clean} if self.network_id else clean
         try:
             self.persist_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.persist_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(self.persist_path)
         except OSError:
             pass

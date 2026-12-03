@@ -402,21 +402,27 @@ def test_eduroam_auto_probe_enables_zero_wait_tunnel_and_roam_home_recovers(monk
 
         monkeypatch.setattr(proxy.resolver, "resolve", _fake_resolve)
 
-        # 1. Simulate Eduroam firewall: fragmentation completely blocked on probe hosts
+        # 1. Failed background probe must NOT poison _tunnel_roots (only real traffic decides)
         async def _eduroam_blocked_probe(host: str):
             return None
 
         monkeypatch.setattr(proxy, "_probe_single_frag_host", _eduroam_blocked_probe)
         await proxy._probe_network_profile()
-
         assert len(proxy._frag_roots) == 0
-        assert {"discord.com", "roblox.com"}.issubset(proxy._tunnel_roots)
-        # User opens Wattpad/Roblox/Discord on Eduroam -> 0ms instant tunnel!
+        assert len(proxy._tunnel_roots) == 0
+
+        # Once real traffic fails on 2 distinct roots on Eduroam, blocked sites route straight to MASQUE
+        proxy._record_tunnel_host("discord.com")
+        proxy._record_tunnel_host("www.roblox.com")
+        assert {"discord.com", "roblox.com"}.issubset(proxy._tunnel_roots.keys())
         assert proxy._should_use_tunnel_directly("www.wattpad.com", None) is True
         assert proxy._should_use_tunnel_directly("friends.roblox.com", None) is True
         assert proxy._should_use_tunnel_directly("pastebin.com", None) is True
-        # Unblocked high-bandwidth services (YouTube/Google) still stay direct!
         assert proxy._should_use_tunnel_directly("www.youtube.com", None) is False
+
+        # Verify 300s TTL self-healing on _tunnel_roots
+        proxy._tunnel_roots["roblox.com"] = time.monotonic() - 1.0
+        assert proxy._is_tunnel_root("roblox.com") is False
 
         # 2. Simulate roaming back to Home 1 Gbps Wi-Fi: flush + re-probe succeeds via tcp_frag
         proxy.flush_caches(clear_persisted=False)
@@ -461,6 +467,8 @@ def test_mixed_policy_network_learns_tunnel_per_root_without_affecting_working_r
         monkeypatch.setattr(proxy.resolver, "resolve", _fake_resolve)
         monkeypatch.setattr(proxy, "_probe_single_frag_host", _mixed_probe)
         await proxy._probe_network_profile()
+        # Real traffic fails on roblox.com while discord.com already passed via tcp_frag
+        proxy._record_tunnel_host("www.roblox.com")
 
         assert "discord.com" in proxy._frag_roots
         assert "roblox.com" in proxy._tunnel_roots
@@ -472,5 +480,54 @@ def test_mixed_policy_network_learns_tunnel_per_root_without_affecting_working_r
         assert proxy._should_use_tunnel_directly("www.wattpad.com", None) is False
         assert proxy._should_use_tunnel_directly("images.rbxcdn.com", None) is False
         proxy.resolver.close()
+
+    asyncio.run(_run())
+
+
+def test_doh_pool_evicts_stale_idle_sockets_and_retries_fresh():
+    """Pooled DoH sockets older than _pool_max_idle must be evicted instead of hanging 1.8s-3.6s."""
+
+    async def _run():
+        resolver = DoHResolver(enabled=True, timeout=1.8)
+        resolver._pool_max_idle = 20.0
+
+        closed_flags = []
+
+        class _FakeReader:
+            def at_eof(self):
+                return False
+
+        class _FakeWriter:
+            transport = None
+
+            def is_closing(self):
+                return False
+
+            def close(self):
+                closed_flags.append(True)
+
+            def get_extra_info(self, name, default=None):
+                return default
+
+        # Push an expired (70s idle) zombie socket into the pool
+        resolver._pool.append((_FakeReader(), _FakeWriter(), time.monotonic() - 70.0))  # type: ignore[arg-type]
+
+        # Calling _borrow_primary must discard the 70s-old socket and NOT return it
+        called_open = {"n": 0}
+
+        async def _fake_open(*args, **kwargs):
+            called_open["n"] += 1
+            return _FakeReader(), _FakeWriter()
+
+        orig_open = asyncio.open_connection
+        asyncio.open_connection = _fake_open  # type: ignore[assignment]
+        try:
+            _, _, reused = await resolver._borrow_primary(fresh=False)
+            assert reused is False
+            assert called_open["n"] == 1
+            assert len(closed_flags) == 1
+        finally:
+            asyncio.open_connection = orig_open  # type: ignore[assignment]
+            resolver.close()
 
     asyncio.run(_run())

@@ -92,6 +92,39 @@ def _query_physical_default_if_index() -> int:
     return idx
 
 
+def get_default_gateway_ip() -> str:
+    """Zero-subprocess Win32 lookup for the active physical IPv4 default gateway IP."""
+    if os.name != "nt":
+        return ""
+    try:
+        iphlpapi = ctypes.windll.iphlpapi
+        size = wintypes.ULONG(0)
+        iphlpapi.GetIpForwardTable(None, ctypes.byref(size), False)
+        if size.value <= 4:
+            return ""
+        buf = ctypes.create_string_buffer(size.value)
+        if iphlpapi.GetIpForwardTable(buf, ctypes.byref(size), False) != 0:
+            return ""
+        count = struct.unpack_from("<I", buf, 0)[0]
+        row_size = ctypes.sizeof(_MIB_IPFORWARDROW)
+        best_metric = 1 << 30
+        best_gw = ""
+        offset = 4
+        for _ in range(count):
+            if offset + row_size > size.value:
+                break
+            row = _MIB_IPFORWARDROW.from_buffer_copy(buf, offset)
+            offset += row_size
+            if row.dwForwardDest == 0 and row.dwForwardMask == 0 and row.dwForwardNextHop != 0:
+                nh = socket.inet_ntoa(struct.pack("<I", row.dwForwardNextHop))
+                if not nh.startswith("172.19.") and int(row.dwForwardMetric1) < best_metric:
+                    best_metric = int(row.dwForwardMetric1)
+                    best_gw = nh
+        return best_gw
+    except OSError:
+        return ""
+
+
 def _is_local_or_private_host(host: str) -> bool:
     clean = host.strip("[]").lower()
     if clean in ("localhost", "::1", "0.0.0.0") or clean.endswith(".local"):
@@ -131,6 +164,9 @@ def tune_socket(writer: asyncio.StreamWriter) -> None:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         with contextlib.suppress(OSError):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        with contextlib.suppress(OSError, AttributeError):
+            # Probe dead sockets after 15s idle (every 5s) instead of Windows' 2-hour default.
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 15000, 5000))
 
 
 async def _connect_bound_physical(
@@ -204,7 +240,7 @@ async def open_upstream(
 class PipeProtocol(asyncio.Protocol):
     """Zero-copy transport-to-transport forwarder bypassing StreamReader buffer copies."""
 
-    __slots__ = ("peer", "telemetry", "is_upload", "done", "orig_protocol", "byte_counter", "on_activity")
+    __slots__ = ("peer", "telemetry", "is_upload", "done", "orig_protocol", "byte_counter", "on_activity", "eof_count")
 
     def __init__(
         self,
@@ -215,6 +251,7 @@ class PipeProtocol(asyncio.Protocol):
         orig_protocol: asyncio.BaseProtocol | None = None,
         byte_counter: list[int] | None = None,
         on_activity=None,
+        eof_count: list[int] | None = None,
     ):
         self.peer = peer
         self.telemetry = telemetry
@@ -223,6 +260,7 @@ class PipeProtocol(asyncio.Protocol):
         self.orig_protocol = orig_protocol
         self.byte_counter = byte_counter
         self.on_activity = on_activity
+        self.eof_count = eof_count
 
     def data_received(self, data: bytes) -> None:
         n = len(data)
@@ -244,7 +282,16 @@ class PipeProtocol(asyncio.Protocol):
 
     def eof_received(self) -> bool:
         if not self.peer.is_closing() and self.peer.can_write_eof():
-            self.peer.write_eof()
+            with contextlib.suppress(OSError):
+                self.peer.write_eof()
+        if self.eof_count is not None:
+            self.eof_count[0] += 1
+            if self.eof_count[0] < 2:
+                # Allow half-closed reverse data to finish draining; once both sides send FIN, close cleanly.
+                return True
+        if not self.peer.is_closing():
+            with contextlib.suppress(Exception):
+                self.peer.close()
         return False
 
     def connection_lost(self, exc) -> None:
@@ -281,6 +328,7 @@ async def bridge_streams(
 
     up_bytes = [0]
     down_bytes = [0]
+    eof_count = [0]
     stalled = False
     stall_timer: asyncio.TimerHandle | None = None
 
@@ -306,6 +354,11 @@ async def bridge_streams(
 
     c_orig = c_tr.get_protocol()
     u_orig = u_tr.get_protocol()
+    # Raise asyncio's default 64 KB write-buffer watermark to 2 MB so 1 Gbps
+    # downloads don't trigger pause_reading() backpressure sawtoothing.
+    with contextlib.suppress(AttributeError, ValueError):
+        c_tr.set_write_buffer_limits(high=2 * 1024 * 1024, low=512 * 1024)
+        u_tr.set_write_buffer_limits(high=2 * 1024 * 1024, low=512 * 1024)
     c_tr.set_protocol(
         PipeProtocol(
             u_tr,
@@ -315,6 +368,7 @@ async def bridge_streams(
             orig_protocol=c_orig,
             byte_counter=up_bytes,
             on_activity=_on_client_data if stall_timeout else None,
+            eof_count=eof_count,
         )
     )
     u_tr.set_protocol(
@@ -326,6 +380,7 @@ async def bridge_streams(
             orig_protocol=u_orig,
             byte_counter=down_bytes,
             on_activity=_on_upstream_data if stall_timeout else None,
+            eof_count=eof_count,
         )
     )
 

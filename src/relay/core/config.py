@@ -42,7 +42,10 @@ STRICT_DIRECT_DOMAINS: tuple[str, ...] = (
     "gstatic.com",
     "googleusercontent.com",
     "googlevideo.com",
+    "gvt1.com",
+    "gvt2.com",
     "youtube.com",
+    "youtu.be",
     "ytimg.com",
     "ggpht.com",
     "microsoft.com",
@@ -62,6 +65,15 @@ STRICT_DIRECT_DOMAINS: tuple[str, ...] = (
     "anthropic.com",
     "cloudflare-dns.com",
     "dns.google",
+    "speedtest.net",
+    "ooklaserver.net",
+    "fast.com",
+    "nflxvideo.net",
+    "speed.cloudflare.com",
+    "twitch.tv",
+    "ttvnw.net",
+    "superonline.net",
+    "turktelekom.com.tr",
 )
 
 

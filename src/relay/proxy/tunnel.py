@@ -25,14 +25,25 @@ async def open_socks5_upstream(
     target_port: int,
     timeout: float = 6.0,
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    """Open a TCP stream to (target_host, target_port) through a local RFC 1928 SOCKS5 proxy."""
-    reader, writer = await open_upstream(socks_host, socks_port, timeout=timeout)
+    """Open a TCP stream to (target_host, target_port) through a local RFC 1928 SOCKS5 proxy.
+
+    Enforces a single total deadline across TCP connect + SOCKS5 greeting + CONNECT reply.
+    """
+    deadline = time.monotonic() + timeout
+
+    def _rem() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise asyncio.TimeoutError("SOCKS5 total timeout exceeded")
+        return left
+
+    reader, writer = await open_upstream(socks_host, socks_port, timeout=_rem())
     try:
 
         # 1. Greeting: VER=5, NMETHODS=1, METHOD=0x00 (No Auth)
         writer.write(b"\x05\x01\x00")
         await writer.drain()
-        greeting = await asyncio.wait_for(reader.readexactly(2), timeout=timeout)
+        greeting = await asyncio.wait_for(reader.readexactly(2), timeout=_rem())
         if greeting != b"\x05\x00":
             raise ConnectionError(f"SOCKS5 handshake rejected: {greeting!r}")
 
@@ -55,18 +66,18 @@ async def open_socks5_upstream(
         await writer.drain()
 
         # 3. CONNECT reply
-        reply_head = await asyncio.wait_for(reader.readexactly(4), timeout=timeout)
+        reply_head = await asyncio.wait_for(reader.readexactly(4), timeout=_rem())
         if reply_head[0] != 0x05 or reply_head[1] != 0x00:
             raise ConnectionError(f"SOCKS5 CONNECT failed (status=0x{reply_head[1]:02x})")
 
         atyp = reply_head[3]
         if atyp == 0x01:
-            await asyncio.wait_for(reader.readexactly(4 + 2), timeout=timeout)
+            await asyncio.wait_for(reader.readexactly(4 + 2), timeout=_rem())
         elif atyp == 0x04:
-            await asyncio.wait_for(reader.readexactly(16 + 2), timeout=timeout)
+            await asyncio.wait_for(reader.readexactly(16 + 2), timeout=_rem())
         elif atyp == 0x03:
-            domain_len = (await asyncio.wait_for(reader.readexactly(1), timeout=timeout))[0]
-            await asyncio.wait_for(reader.readexactly(domain_len + 2), timeout=timeout)
+            domain_len = (await asyncio.wait_for(reader.readexactly(1), timeout=_rem()))[0]
+            await asyncio.wait_for(reader.readexactly(domain_len + 2), timeout=_rem())
         else:
             raise ConnectionError(f"Unsupported SOCKS5 ATYP: 0x{atyp:02x}")
 

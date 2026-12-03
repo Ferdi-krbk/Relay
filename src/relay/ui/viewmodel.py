@@ -103,6 +103,7 @@ def format_uptime(seconds: int) -> str:
 
 class RelayViewModel(QObject):
     changed = Signal()
+    eventsChanged = Signal()
     _actionCompleted = Signal(object, str)
     _diagnosticsCompleted = Signal(object)
     _updateChecked = Signal(object)
@@ -112,6 +113,7 @@ class RelayViewModel(QObject):
         self.service = service
         self._executor = ThreadPoolExecutor(max_workers=2)
         self._status = ServiceStatus(active_port=None, ready=False, stats=None)
+        self._last_events_sig: tuple | None = None
         self._busy = False
         self._disconnecting = False
         self._error = ""
@@ -301,7 +303,7 @@ class RelayViewModel(QObject):
     def failedCount(self) -> int:
         return int(self._stats().get("strategy_counts", {}).get("failed", 0))
 
-    @Property("QVariantList", notify=changed)
+    @Property("QVariantList", notify=eventsChanged)
     def recentEvents(self) -> list:
         return list(self._stats().get("recent_events", []))
 
@@ -564,6 +566,11 @@ class RelayViewModel(QObject):
                 self._peak_bps = 0.0
             if kind == "action":
                 self._error = ""
+            events = (status.stats or {}).get("recent_events") or []
+            sig = (len(events), tuple(events[0].items()) if events else ())
+            if sig != self._last_events_sig:
+                self._last_events_sig = sig
+                self.eventsChanged.emit()
         self.changed.emit()
 
     # --- Updates ---

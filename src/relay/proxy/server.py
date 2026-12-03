@@ -30,6 +30,7 @@ from relay.proxy.pipe import (
     PipeProtocol,
     abort_writer,
     bridge_streams,
+    get_default_gateway_ip,
     open_upstream,
     tune_socket,
 )
@@ -77,6 +78,15 @@ def _detect_local_ip() -> str:
             return ip
     except OSError:
         return ""
+
+
+def _detect_network_id() -> str:
+    """Return a lightweight 'local_ip|gateway_ip' fingerprint for the active physical network."""
+    ip = _detect_local_ip()
+    gw = get_default_gateway_ip()
+    if not ip and not gw:
+        return ""
+    return f"{ip}|{gw}"
 
 
 def _parse_headers(request: bytes) -> dict[str, str]:
@@ -148,14 +158,22 @@ class ProxyServer:
         self.bypass_loopback = bypass_loopback
 
         self.resolver = DoHResolver(enabled=doh_enabled)
-        self.strategies = StrategyCache(persist_path=learned_path)
+        self._network_id = _detect_network_id() if learned_path is not None else ""
+        self.strategies = StrategyCache(persist_path=learned_path, network_id=self._network_id)
         self._doh_hosts: set[str] = set()
         self._frag_roots: set[str] = set()
         self._root_frag_strategy: dict[str, str] = {}
         self._root_frag_ok: dict[str, int] = {}
-        self._tunnel_roots: set[str] = set()
+        self._tunnel_roots: dict[str, float] = {}
+        self._tunnel_root_ttl: float = 300.0
         self._root_tunnel_fallbacks: dict[str, int] = {}
         self._tunnel_host_streaks: dict[str, int] = {}
+        for saved_host, (saved_strat, _) in self.strategies._persisted.items():
+            if saved_strat in ("tcp_frag", "tls_record"):
+                saved_root = self._root_domain(saved_host)
+                self._frag_roots.add(saved_root)
+                self._root_frag_strategy[saved_root] = saved_strat
+                self._doh_hosts.add(saved_host)
         self._tunnel_failures = 0
         self._first_tunnel_fail_ts = 0.0
         self._last_tunnel_restart = 0.0
@@ -205,6 +223,25 @@ class ProxyServer:
             return ".".join(parts[-3:])
         return ".".join(parts[-2:]) if len(parts) >= 2 else (parts[0] if parts else "")
 
+    def _prune_tunnel_roots(self) -> None:
+        now = time.monotonic()
+        expired = [r for r, exp in self._tunnel_roots.items() if exp <= now]
+        for r in expired:
+            self._tunnel_roots.pop(r, None)
+            self._root_tunnel_fallbacks.pop(r, None)
+
+    def _is_tunnel_root(self, root: str) -> bool:
+        if not root:
+            return False
+        exp = self._tunnel_roots.get(root)
+        if exp is None:
+            return False
+        if exp <= time.monotonic():
+            self._tunnel_roots.pop(root, None)
+            self._root_tunnel_fallbacks.pop(root, None)
+            return False
+        return True
+
     def _should_use_tunnel_directly(self, hostname: str, cached: str | None) -> bool:
         if self.tunnel_port is None:
             return False
@@ -214,11 +251,12 @@ class ProxyServer:
             return True
         if domain_matches(hostname, STRICT_DIRECT_DOMAINS):
             return False
+        self._prune_tunnel_roots()
         root = self._root_domain(hostname)
-        # Per-root tunnel learning: if a specific root domain failed all non-tunnel paths
+        # Per-root tunnel learning (300s TTL): if a specific root domain failed all non-tunnel paths
         # and has NEVER succeeded via fragmentation on this network, route its subdomains
         # straight to MASQUE even if other roots (e.g. discord.com) work via TCP fragmentation.
-        if root and root in self._tunnel_roots and root not in self._frag_roots:
+        if root and self._is_tunnel_root(root) and root not in self._frag_roots:
             return True
         # Global strict campus shortcut ONLY when ZERO fragmentation has succeeded anywhere.
         if (
@@ -240,7 +278,7 @@ class ProxyServer:
                 self._root_frag_strategy[root] = strategy
                 if ok_cnt >= self._root_tunnel_fallbacks.get(root, 0):
                     self._frag_roots.add(root)
-                    self._tunnel_roots.discard(root)
+                    self._tunnel_roots.pop(root, None)
 
     def _record_tunnel_host(self, hostname: str) -> None:
         if domain_matches(hostname, STRICT_DIRECT_DOMAINS):
@@ -252,14 +290,15 @@ class ProxyServer:
         if root:
             fail_cnt = self._root_tunnel_fallbacks.get(root, 0) + 1
             self._root_tunnel_fallbacks[root] = fail_cnt
+        expires_at = time.monotonic() + self._tunnel_root_ttl
         if root in self._frag_roots:
             # If a firewall partially/probabilistically drops fragmentation on this root
             # (3+ tunnel fallbacks outnumbering frag successes), demote the root to tunnel
-            # so sibling subdomains stop paying repeated timeouts.
+            # for 300s so sibling subdomains stop paying repeated timeouts.
             if fail_cnt >= 3 and fail_cnt > self._root_frag_ok.get(root, 0):
                 self._frag_roots.discard(root)
                 self._root_frag_strategy.pop(root, None)
-                self._tunnel_roots.add(root)
+                self._tunnel_roots[root] = expires_at
                 self.strategies.set(hostname, "tunnel", persist=False)
                 return
             if streak >= 2:
@@ -267,7 +306,7 @@ class ProxyServer:
             return
         self.strategies.set(hostname, "tunnel", persist=False)
         if root:
-            self._tunnel_roots.add(root)
+            self._tunnel_roots[root] = expires_at
 
     @staticmethod
     def _build_probe_client_hello(hostname: str) -> bytes:
@@ -308,10 +347,12 @@ class ProxyServer:
         except (OSError, asyncio.TimeoutError):
             return None
 
-    async def _probe_network_profile(self) -> None:
-        """Classify Home ISP (1 Gbps TCP frag) vs Eduroam/Campus firewall (~0ms MASQUE) at startup/roam."""
+    async def _probe_network_profile(self, *, delay: float = 0.0) -> None:
+        """Warm fragmentation hints in the background without ever poisoning _tunnel_roots on probe glitches."""
         if not self.prewarm_doh or not self.resolver.enabled or self.mode != NetworkMode.AUTO:
             return
+        if delay > 0:
+            await asyncio.sleep(delay)
         probe_hosts = ("discord.com", "www.roblox.com")
         ips = await asyncio.gather(*(self.resolver.resolve(h) for h in probe_hosts), return_exceptions=True)
         if not any(isinstance(ip, str) and ip for ip in ips):
@@ -321,8 +362,6 @@ class ProxyServer:
             if isinstance(res, str) and res in ("direct", "tcp_frag", "tls_record"):
                 self._record_frag_host(host, res)
                 self.strategies.set(host, res, persist=(res != "direct"))
-            else:
-                self._record_tunnel_host(host)
 
     async def _prewarm_tunnel(self) -> None:
         """Complete usque's lazy initial MASQUE handshake in the background so user tabs open in ~200ms."""
@@ -446,8 +485,8 @@ class ProxyServer:
         }
 
     async def _network_monitor(self) -> None:
-        """Detect local IP changes (Wi-Fi roaming) or system wake-from-sleep and flush stale caches."""
-        last_ip = _detect_local_ip()
+        """Detect network changes (local IP + gateway IP) or wake-from-sleep and cleanly reset stale state."""
+        last_net = _detect_network_id()
         last_mono = time.monotonic()
         last_wall = time.time()
         while not self.shutdown_event.is_set():
@@ -455,14 +494,19 @@ class ProxyServer:
             now_mono = time.monotonic()
             now_wall = time.time()
             wall_drift = abs((now_wall - last_wall) - (now_mono - last_mono))
-            cur_ip = _detect_local_ip()
-            if wall_drift > 15.0 or (cur_ip and last_ip and cur_ip != last_ip):
+            cur_net = _detect_network_id()
+            if wall_drift > 15.0 or (cur_net and last_net and cur_net != last_net):
+                self._network_id = cur_net
+                if cur_net:
+                    self.strategies.set_network_id(cur_net)
                 self.flush_caches(clear_persisted=False)
+                self._close_active_transports()
                 if self.prewarm_doh and self.resolver.enabled:
                     self._spawn_bg(self.resolver.prewarm())
-                    self._spawn_bg(self._probe_network_profile())
-                if self._managed_tunnel is not None:
-                    self._spawn_bg(self._restart_managed_tunnel())
+                    self._spawn_bg(self._probe_network_profile(delay=3.0))
+                if self._managed_tunnel is not None and self._managed_tunnel.available:
+                    # usque runs with --always-reconnect -k 10s; prewarm instead of cold-killing it.
+                    self._spawn_bg(self._prewarm_tunnel())
             if (
                 self._managed_tunnel is not None
                 and not self._managed_tunnel.available
@@ -471,8 +515,8 @@ class ProxyServer:
                 if await asyncio.to_thread(self._managed_tunnel.start):
                     self.tunnel_port = self._managed_tunnel.port
                     self._spawn_bg(self._prewarm_tunnel())
-            if cur_ip:
-                last_ip = cur_ip
+            if cur_net:
+                last_net = cur_net
             last_mono = now_mono
             last_wall = now_wall
 
@@ -755,15 +799,19 @@ class ProxyServer:
             self.telemetry.on_connection_open()
             counted = True
 
-            # Loopback targets must NEVER go through DoH, DPI fragmentation, or MASQUE tunnel.
-            if self.bypass_loopback and (hostname in ("localhost", "127.0.0.1", "::1") or hostname.startswith("127.")):
+            # Loopback and user bypass_domains must NEVER go through DoH, DPI fragmentation, or MASQUE tunnel.
+            if (
+                self.bypass_loopback
+                and (hostname in ("localhost", "127.0.0.1", "::1") or hostname.startswith("127."))
+            ) or (self.bypass_domains and domain_matches(hostname, self.bypass_domains)):
                 upstream_reader, upstream = await open_upstream(hostname, port, timeout=4.0)
                 self._track_stream(upstream)
                 writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await writer.drain()
                 connected = True
                 latency_ms = int((time.monotonic() - started) * 1000)
-                self.telemetry.record_event(hostname, "direct", True, latency_ms, "loopback")
+                note = "bypass" if (self.bypass_domains and domain_matches(hostname, self.bypass_domains)) else "loopback"
+                self.telemetry.record_event(hostname, "direct", True, latency_ms, note)
                 await bridge_streams(reader, writer, upstream_reader, upstream, self.telemetry)
                 return
 
@@ -786,6 +834,7 @@ class ProxyServer:
                     cached = None
 
             connect_timeout = 2.0 if self.tunnel_port is not None else 8.0
+            connect_rtt = 0.15
             if not via_tunnel:
                 # Smart DNS: Normal unblocked hosts use instant system DNS (local CDN edge);
                 # DoH is used upfront only for forced domains or hosts that previously needed DoH.
@@ -793,24 +842,30 @@ class ProxyServer:
                 resolved_ip = await self.resolver.resolve(hostname) if use_doh_first else None
                 target_host = resolved_ip or hostname
 
+                conn_t0 = time.monotonic()
                 try:
                     upstream_reader, upstream = await open_upstream(target_host, port, timeout=connect_timeout)
+                    connect_rtt = max(0.01, time.monotonic() - conn_t0)
                 except (OSError, asyncio.TimeoutError):
                     opened = False
                     if not resolved_ip and self.resolver.enabled:
                         resolved_ip = await self.resolver.resolve(hostname)
                         if resolved_ip:
                             target_host = resolved_ip
+                            conn_t0 = time.monotonic()
                             with contextlib.suppress(OSError, asyncio.TimeoutError):
                                 upstream_reader, upstream = await open_upstream(
                                     target_host, port, timeout=connect_timeout
                                 )
+                                connect_rtt = max(0.01, time.monotonic() - conn_t0)
                                 self._doh_hosts.add(hostname)
                                 opened = True
                     elif resolved_ip and (self.tunnel_port is None or not force_frag):
                         target_host = hostname
+                        conn_t0 = time.monotonic()
                         with contextlib.suppress(OSError, asyncio.TimeoutError):
                             upstream_reader, upstream = await open_upstream(hostname, port, timeout=connect_timeout)
+                            connect_rtt = max(0.01, time.monotonic() - conn_t0)
                             opened = True
                     if not opened:
                         if self.tunnel_port is not None:
@@ -819,6 +874,10 @@ class ProxyServer:
                             self._record_tunnel_host(hostname)
                         else:
                             raise
+                if not via_tunnel and self.tunnel_port is not None:
+                    # Scale hello_timeout by measured TCP connect RTT: keeps home 400ms US handshakes
+                    # well inside budget while cutting silent DPI blackhole waits to ~1.0-1.3s.
+                    hello_timeout = min(hello_timeout, max(1.0, connect_rtt * 8.0))
 
             writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await writer.drain()
@@ -827,7 +886,9 @@ class ProxyServer:
             peername = upstream.get_extra_info("peername")
             upstream_ip = str(peername[0]) if isinstance(peername, tuple) and peername else target_host
 
+            pre_hello_elapsed = time.monotonic() - started
             hello, is_tls = await read_client_hello(reader)
+            tls_started = time.monotonic()
             if is_tls:
                 async def _complete_tls_handshake():
                     nonlocal upstream_reader, upstream, resolved_ip, target_host
@@ -861,6 +922,7 @@ class ProxyServer:
                     tunnel_cb = _tracked_tunnel_open if self.tunnel_port is not None else None
                     # Strictly use MASQUE tunnel ONLY after direct + TCP/TLS fragmentation all fail.
                     adaptive_tunnel_delay = None
+                    effective_race_delay = max(self.race_delay, min(connect_rtt * 2.5, 0.55))
                     try:
                         if cached:
                             try:
@@ -885,7 +947,7 @@ class ProxyServer:
                                     target_host,
                                     port,
                                     delay=self.delay,
-                                    race_delay=self.race_delay,
+                                    race_delay=effective_race_delay,
                                     prefer_tls_records=self.prefer_tls_records,
                                     race_both=self.race_both,
                                     force_fragment=force_frag,
@@ -915,7 +977,7 @@ class ProxyServer:
                                     target_host,
                                     port,
                                     delay=self.delay,
-                                    race_delay=self.race_delay,
+                                    race_delay=effective_race_delay,
                                     prefer_tls_records=self.prefer_tls_records,
                                     race_both=self.race_both,
                                     force_fragment=force_frag,
@@ -940,7 +1002,7 @@ class ProxyServer:
                                                 target_host,
                                                 port,
                                                 delay=self.delay,
-                                                race_delay=self.race_delay,
+                                                race_delay=effective_race_delay,
                                                 prefer_tls_records=self.prefer_tls_records,
                                                 race_both=self.race_both,
                                                 force_fragment=True,
@@ -989,7 +1051,7 @@ class ProxyServer:
                     _complete_tls_handshake(), reader, writer
                 )
 
-                latency_ms = int((time.monotonic() - started) * 1000)
+                latency_ms = int((pre_hello_elapsed + (time.monotonic() - tls_started)) * 1000)
                 note = "MASQUE" if used_strategy == "tunnel" else ("DoH" if resolved_ip else "")
                 self.telemetry.record_event(hostname, used_strategy, True, latency_ms, note)
                 self.telemetry.add_bytes(len(first_response), is_upload=False)
@@ -999,7 +1061,7 @@ class ProxyServer:
                 used_strategy = "tunnel" if via_tunnel else "direct"
                 upstream.write(hello)
                 await upstream.drain()
-                latency_ms = int((time.monotonic() - started) * 1000)
+                latency_ms = int((pre_hello_elapsed + (time.monotonic() - tls_started)) * 1000)
                 self.telemetry.record_event(
                     hostname,
                     used_strategy,

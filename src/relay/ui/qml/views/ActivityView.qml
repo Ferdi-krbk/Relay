@@ -58,7 +58,7 @@ Item {
                 anchors.topMargin: 8
                 anchors.bottomMargin: 8
                 clip: true
-                model: network.recentEvents
+                model: root.visible ? network.recentEvents : []
                 visible: network.recentEvents.length > 0
 
                 delegate: Item {
