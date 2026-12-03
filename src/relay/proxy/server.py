@@ -165,9 +165,8 @@ class ProxyServer:
         self._root_frag_strategy: dict[str, str] = {}
         self._root_frag_ok: dict[str, int] = {}
         self._tunnel_roots: dict[str, float] = {}
-        self._tunnel_root_ttl: float = 86400.0
+        self._tunnel_root_ttl: float = 300.0
         self._root_tunnel_fallbacks: dict[str, int] = {}
-        self._root_tunnel_streaks: dict[str, int] = {}
         self._tunnel_host_streaks: dict[str, int] = {}
         for saved_host, (saved_strat, _) in self.strategies._persisted.items():
             if saved_strat in ("tcp_frag", "tls_record"):
@@ -274,12 +273,10 @@ class ProxyServer:
         if strategy in ("tcp_frag", "tls_record"):
             root = self._root_domain(hostname)
             if root:
-                self._root_tunnel_streaks.pop(root, None)
                 ok_cnt = self._root_frag_ok.get(root, 0) + 1
                 self._root_frag_ok[root] = ok_cnt
-                fail_cnt = self._root_tunnel_fallbacks.get(root, 0)
-                if ok_cnt > fail_cnt or (fail_cnt == 0 and ok_cnt >= 1):
-                    self._root_frag_strategy[root] = strategy
+                self._root_frag_strategy[root] = strategy
+                if ok_cnt >= self._root_tunnel_fallbacks.get(root, 0):
                     self._frag_roots.add(root)
                     self._tunnel_roots.pop(root, None)
 
@@ -290,18 +287,15 @@ class ProxyServer:
         streak = self._tunnel_host_streaks.get(hostname, 0) + 1
         self._tunnel_host_streaks[hostname] = streak
         fail_cnt = 0
-        root_streak = 0
         if root:
             fail_cnt = self._root_tunnel_fallbacks.get(root, 0) + 1
             self._root_tunnel_fallbacks[root] = fail_cnt
-            root_streak = self._root_tunnel_streaks.get(root, 0) + 1
-            self._root_tunnel_streaks[root] = root_streak
         expires_at = time.monotonic() + self._tunnel_root_ttl
         if root in self._frag_roots:
             # If a firewall partially/probabilistically drops fragmentation on this root
-            # (3+ tunnel fallbacks outnumbering frag successes, OR 3+ consecutive tunnel fallbacks),
-            # demote the root to tunnel for 300s so sibling subdomains stop paying repeated timeouts.
-            if (fail_cnt >= 3 and fail_cnt > self._root_frag_ok.get(root, 0)) or root_streak >= 3:
+            # (3+ tunnel fallbacks outnumbering frag successes), demote the root to tunnel
+            # for 300s so sibling subdomains stop paying repeated timeouts.
+            if fail_cnt >= 3 and fail_cnt > self._root_frag_ok.get(root, 0):
                 self._frag_roots.discard(root)
                 self._root_frag_strategy.pop(root, None)
                 self._tunnel_roots[root] = expires_at
@@ -452,7 +446,6 @@ class ProxyServer:
         self._root_frag_ok.clear()
         self._tunnel_roots.clear()
         self._root_tunnel_fallbacks.clear()
-        self._root_tunnel_streaks.clear()
         self._tunnel_host_streaks.clear()
         self.resolver.flush()
 
@@ -840,7 +833,7 @@ class ProxyServer:
                     self.strategies.invalidate(hostname)
                     cached = None
 
-            connect_timeout = 1.0 if self.tunnel_port is not None else 8.0
+            connect_timeout = 2.0 if self.tunnel_port is not None else 8.0
             connect_rtt = 0.15
             if not via_tunnel:
                 # Smart DNS: Normal unblocked hosts use instant system DNS (local CDN edge);
@@ -856,22 +849,13 @@ class ProxyServer:
                 except (OSError, asyncio.TimeoutError):
                     opened = False
                     if not resolved_ip and self.resolver.enabled:
-                        sys_ips: set[str] = set()
-                        with contextlib.suppress(OSError):
-                            loop = asyncio.get_running_loop()
-                            infos = await asyncio.wait_for(
-                                loop.getaddrinfo(hostname, port, family=socket.AF_INET, type=socket.SOCK_STREAM),
-                                timeout=0.2,
-                            )
-                            sys_ips = {str(info[4][0]) for info in infos if info and info[4]}
                         resolved_ip = await self.resolver.resolve(hostname)
-                        # Never dial the exact same IP twice when an ISP/firewall IP-blocks a host.
-                        if resolved_ip and resolved_ip not in sys_ips:
+                        if resolved_ip:
                             target_host = resolved_ip
                             conn_t0 = time.monotonic()
                             with contextlib.suppress(OSError, asyncio.TimeoutError):
                                 upstream_reader, upstream = await open_upstream(
-                                    target_host, port, timeout=min(connect_timeout, 0.8)
+                                    target_host, port, timeout=connect_timeout
                                 )
                                 connect_rtt = max(0.01, time.monotonic() - conn_t0)
                                 self._doh_hosts.add(hostname)
@@ -880,9 +864,7 @@ class ProxyServer:
                         target_host = hostname
                         conn_t0 = time.monotonic()
                         with contextlib.suppress(OSError, asyncio.TimeoutError):
-                            upstream_reader, upstream = await open_upstream(
-                                hostname, port, timeout=min(connect_timeout, 0.8)
-                            )
+                            upstream_reader, upstream = await open_upstream(hostname, port, timeout=connect_timeout)
                             connect_rtt = max(0.01, time.monotonic() - conn_t0)
                             opened = True
                     if not opened:

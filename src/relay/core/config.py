@@ -55,7 +55,6 @@ STRICT_DIRECT_DOMAINS: tuple[str, ...] = (
     "windowsupdate.com",
     "github.com",
     "githubusercontent.com",
-    "githubassets.com",
     "apple.com",
     "icloud.com",
     "whatsapp.com",
