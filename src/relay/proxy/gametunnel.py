@@ -326,7 +326,7 @@ def build_singbox_config(
                 "auto_route": True,
                 "strict_route": False,
                 "route_exclude_address": list(_TUN_EXCLUDE_CIDRS),
-                "stack": "gvisor",
+                "stack": "mixed",
             }
         ],
         "outbounds": [
@@ -345,7 +345,7 @@ def build_singbox_config(
             "default_domain_resolver": "local",
             "rules": [
                 {"process_name": self_procs, "action": "route", "outbound": "direct"},
-                {"port": 53, "action": "hijack-dns"},
+                {"process_name": cleaned, "port": 53, "action": "hijack-dns"},
                 {"ip_is_private": True, "action": "route", "outbound": "direct"},
                 {"process_name": cleaned, "action": "route", "outbound": "usque-socks"},
             ],
