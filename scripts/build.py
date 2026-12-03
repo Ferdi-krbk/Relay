@@ -21,12 +21,13 @@ def main() -> None:
     assets_dir = ui_dir / "assets"
     icon_path = build_brand_assets(assets_dir)
 
+    onedir = "--onedir" in sys.argv[1:]
     command = [
         sys.executable,
         "-m",
         "PyInstaller",
         "--noconfirm",
-        "--onefile",
+        "--onedir" if onedir else "--onefile",
         "--windowed",
         "--name",
         "Relay",
@@ -90,6 +91,10 @@ def main() -> None:
     )
 
     subprocess.run(command, cwd=ROOT, env=env, check=True)
+    if onedir:
+        built_dir = ROOT / "dist" / "Relay"
+        print(f"Built onedir: {built_dir}")
+        return
     built = ROOT / "dist" / "Relay.exe"
     if "--dist-only" not in sys.argv[1:]:
         desktop_target = Path.home() / "Desktop" / "Relay.exe"

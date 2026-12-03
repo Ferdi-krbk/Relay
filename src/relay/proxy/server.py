@@ -165,7 +165,7 @@ class ProxyServer:
         self._root_frag_strategy: dict[str, str] = {}
         self._root_frag_ok: dict[str, int] = {}
         self._tunnel_roots: dict[str, float] = {}
-        self._tunnel_root_ttl: float = 300.0
+        self._tunnel_root_ttl: float = 86400.0
         self._root_tunnel_fallbacks: dict[str, int] = {}
         self._root_tunnel_streaks: dict[str, int] = {}
         self._tunnel_host_streaks: dict[str, int] = {}
@@ -840,7 +840,7 @@ class ProxyServer:
                     self.strategies.invalidate(hostname)
                     cached = None
 
-            connect_timeout = 2.0 if self.tunnel_port is not None else 8.0
+            connect_timeout = 1.0 if self.tunnel_port is not None else 8.0
             connect_rtt = 0.15
             if not via_tunnel:
                 # Smart DNS: Normal unblocked hosts use instant system DNS (local CDN edge);
@@ -856,13 +856,22 @@ class ProxyServer:
                 except (OSError, asyncio.TimeoutError):
                     opened = False
                     if not resolved_ip and self.resolver.enabled:
+                        sys_ips: set[str] = set()
+                        with contextlib.suppress(OSError):
+                            loop = asyncio.get_running_loop()
+                            infos = await asyncio.wait_for(
+                                loop.getaddrinfo(hostname, port, family=socket.AF_INET, type=socket.SOCK_STREAM),
+                                timeout=0.2,
+                            )
+                            sys_ips = {str(info[4][0]) for info in infos if info and info[4]}
                         resolved_ip = await self.resolver.resolve(hostname)
-                        if resolved_ip:
+                        # Never dial the exact same IP twice when an ISP/firewall IP-blocks a host.
+                        if resolved_ip and resolved_ip not in sys_ips:
                             target_host = resolved_ip
                             conn_t0 = time.monotonic()
                             with contextlib.suppress(OSError, asyncio.TimeoutError):
                                 upstream_reader, upstream = await open_upstream(
-                                    target_host, port, timeout=connect_timeout
+                                    target_host, port, timeout=min(connect_timeout, 0.8)
                                 )
                                 connect_rtt = max(0.01, time.monotonic() - conn_t0)
                                 self._doh_hosts.add(hostname)
@@ -871,7 +880,9 @@ class ProxyServer:
                         target_host = hostname
                         conn_t0 = time.monotonic()
                         with contextlib.suppress(OSError, asyncio.TimeoutError):
-                            upstream_reader, upstream = await open_upstream(hostname, port, timeout=connect_timeout)
+                            upstream_reader, upstream = await open_upstream(
+                                hostname, port, timeout=min(connect_timeout, 0.8)
+                            )
                             connect_rtt = max(0.01, time.monotonic() - conn_t0)
                             opened = True
                     if not opened:
