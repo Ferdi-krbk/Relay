@@ -32,6 +32,10 @@ DEFAULT_GAME_APPS: tuple[str, ...] = (
     "RobloxPlayerLauncher.exe",
     "RobloxStudioBeta.exe",
     "Discord.exe",
+    "steam.exe",
+    "steamwebhelper.exe",
+    "EpicGamesLauncher.exe",
+    "EpicWebHelper.exe",
 )
 
 # Major unblocked high-bandwidth services kept direct in Strict (Tünel) mode
