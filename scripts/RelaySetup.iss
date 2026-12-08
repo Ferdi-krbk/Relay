@@ -1,6 +1,6 @@
 ; Inno Setup script for Relay (per-user fast --onedir install, <1s cold launch)
 #define MyAppName "Relay"
-#define MyAppVersion "3.0.0"
+#define MyAppVersion "3.0.1"
 #define MyAppPublisher "Ferdi-krbk"
 #define MyAppURL "https://github.com/Ferdi-krbk/Relay"
 #define MyAppExeName "Relay.exe"

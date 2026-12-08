@@ -42,6 +42,7 @@ pub struct ProxyServer {
     frag_roots: Mutex<HashSet<String>>,
     root_frag_strategy: Mutex<HashMap<String, Strategy>>,
     tunnel_hosts: Mutex<HashSet<String>>,
+    tunnel_fallback_counts: Mutex<HashMap<String, u32>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     bound_port: Mutex<u16>,
@@ -75,6 +76,7 @@ impl ProxyServer {
             frag_roots: Mutex::new(HashSet::new()),
             root_frag_strategy: Mutex::new(HashMap::new()),
             tunnel_hosts: Mutex::new(HashSet::new()),
+            tunnel_fallback_counts: Mutex::new(HashMap::new()),
             shutdown_tx: tx,
             shutdown_rx: rx,
             bound_port: Mutex::new(cfg.port),
@@ -105,7 +107,21 @@ impl ProxyServer {
         self.frag_roots.lock().clear();
         self.root_frag_strategy.lock().clear();
         self.tunnel_hosts.lock().clear();
+        self.tunnel_fallback_counts.lock().clear();
         self.resolver.flush();
+    }
+
+    fn note_tunnel_fallback(&self, hostname: &str) {
+        let count = {
+            let mut map = self.tunnel_fallback_counts.lock();
+            let entry = map.entry(hostname.to_string()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        if count >= 3 {
+            self.tunnel_hosts.lock().insert(hostname.to_string());
+            self.strategies.set(hostname, Strategy::Tunnel, false);
+        }
     }
 
     pub fn on_network_change(&self) {
@@ -468,10 +484,11 @@ impl ProxyServer {
             }
         });
         let tunnel_available = self.tunnel_ready.load(Ordering::Relaxed);
-        let connect_timeout = if tunnel_available {
+        let is_strict_direct = domain_matches_static(&hostname, STRICT_DIRECT_DOMAINS);
+        let connect_timeout = if tunnel_available && !is_strict_direct {
             Duration::from_millis(2200)
         } else {
-            Duration::from_secs(7)
+            Duration::from_secs(6)
         };
 
         let mut via_tunnel = false;
@@ -480,7 +497,7 @@ impl ProxyServer {
         let mut connect_rtt = Duration::from_millis(120);
 
         let should_tunnel_first = tunnel_available
-            && !domain_matches_static(&hostname, STRICT_DIRECT_DOMAINS)
+            && !is_strict_direct
             && (cached == Some(Strategy::Tunnel) || self.tunnel_hosts.lock().contains(&hostname));
 
         let mut upstream = if should_tunnel_first {
@@ -527,10 +544,13 @@ impl ProxyServer {
                             }
                         }
                     }
-                    if upstream.is_none() && self.tunnel_ready.load(Ordering::Relaxed) {
+                    if upstream.is_none()
+                        && !is_strict_direct
+                        && self.tunnel_ready.load(Ordering::Relaxed)
+                    {
                         let s = self.open_tunnel(&hostname, port).await?;
                         via_tunnel = true;
-                        self.tunnel_hosts.lock().insert(hostname.clone());
+                        self.note_tunnel_fallback(&hostname);
                         upstream = Some(s);
                     }
                 }
@@ -659,6 +679,7 @@ impl ProxyServer {
 
             match handshake_res {
                 Ok((u, resp, strat)) => {
+                    self.tunnel_fallback_counts.lock().remove(&hostname);
                     if strat != Strategy::Direct {
                         self.frag_roots.lock().insert(root.clone());
                         self.root_frag_strategy.lock().insert(root.clone(), strat);
@@ -702,8 +723,9 @@ impl ProxyServer {
                     }
 
                     if let Some(won) = doh_won {
+                        self.tunnel_fallback_counts.lock().remove(&hostname);
                         won
-                    } else if self.tunnel_ready.load(Ordering::Relaxed) {
+                    } else if !is_strict_direct && self.tunnel_ready.load(Ordering::Relaxed) {
                         let tun = self.open_tunnel(&hostname, port).await?;
                         let (u, resp) = exchange_hello(
                             tun,
@@ -714,8 +736,7 @@ impl ProxyServer {
                             Duration::from_millis(7500),
                         )
                         .await?;
-                        self.tunnel_hosts.lock().insert(hostname.clone());
-                        self.strategies.set(&hostname, Strategy::Tunnel, false);
+                        self.note_tunnel_fallback(&hostname);
                         (u, resp, Strategy::Tunnel)
                     } else {
                         return Err(first_err);
@@ -797,5 +818,33 @@ fn root_domain(host: &str) -> String {
         format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
     } else {
         host.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tunnel_promotion_requires_three_consecutive_fallbacks() {
+        let srv = ProxyServer::new(&AppConfig::default(), false);
+        srv.note_tunnel_fallback("example.org");
+        assert!(!srv.tunnel_hosts.lock().contains("example.org"));
+        srv.note_tunnel_fallback("example.org");
+        assert!(!srv.tunnel_hosts.lock().contains("example.org"));
+        srv.note_tunnel_fallback("example.org");
+        assert!(srv.tunnel_hosts.lock().contains("example.org"));
+        assert_eq!(srv.strategies.get("example.org"), Some(Strategy::Tunnel));
+    }
+
+    #[test]
+    fn google_and_youtube_match_strict_direct_domains() {
+        assert!(domain_matches_static("www.google.com", STRICT_DIRECT_DOMAINS));
+        assert!(domain_matches_static(
+            "oauthaccountmanager.googleapis.com",
+            STRICT_DIRECT_DOMAINS
+        ));
+        assert!(domain_matches_static("rr1---sn.googlevideo.com", STRICT_DIRECT_DOMAINS));
+        assert!(!domain_matches_static("discord.com", STRICT_DIRECT_DOMAINS));
     }
 }
