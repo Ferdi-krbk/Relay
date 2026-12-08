@@ -1,6 +1,6 @@
 ; Inno Setup script for Relay (per-user fast --onedir install, <1s cold launch)
 #define MyAppName "Relay"
-#define MyAppVersion "2.1.1"
+#define MyAppVersion "3.0.0"
 #define MyAppPublisher "Ferdi-krbk"
 #define MyAppURL "https://github.com/Ferdi-krbk/Relay"
 #define MyAppExeName "Relay.exe"
@@ -35,7 +35,7 @@ Name: "desktopicon"; Description: "Masaüstü kısayolu oluştur"; GroupDescript
 Name: "startupicon"; Description: "Windows ile tepside başlat"; GroupDescription: "Ek görevler:"
 
 [Files]
-Source: "..\dist\Relay\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\Relay-v3\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -45,3 +45,12 @@ Name: "{userstartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameter
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} uygulamasını başlat"; Flags: nowait postinstall skipifsilent
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  Exec('taskkill.exe', '/F /IM Relay.exe /IM usque.exe /IM sing-box.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;

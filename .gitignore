@@ -6,6 +6,11 @@ venv/
 build/
 dist/
 bin/
+target/
+ui/node_modules/
+ui/dist/
+src-tauri/target/
+src-tauri/gen/
 *.spec
 *.egg-info/
 *.log
