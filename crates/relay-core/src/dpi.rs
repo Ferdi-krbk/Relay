@@ -98,6 +98,20 @@ impl StrategyCache {
         self.mem.lock().is_empty()
     }
 
+    /// Returns all currently valid learned DPI fragmentation entries (`TcpFrag` / `TlsRecord`)
+    /// so `ProxyServer` can immediately seed root-domain strategy inheritance on startup.
+    pub fn learned_frag_entries(&self) -> Vec<(String, Strategy)> {
+        let now = Instant::now();
+        self.mem
+            .lock()
+            .iter()
+            .filter(|(_, v)| {
+                v.expires_at > now && matches!(v.strategy, Strategy::TcpFrag | Strategy::TlsRecord)
+            })
+            .map(|(h, v)| (h.clone(), v.strategy))
+            .collect()
+    }
+
     pub fn set_network_id(&self, net_id: String) {
         {
             let mut cur = self.network_id.lock();

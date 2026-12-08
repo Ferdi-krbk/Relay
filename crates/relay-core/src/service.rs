@@ -42,9 +42,15 @@ impl RelayService {
         let store = ConfigStore::default_store();
         let mut cfg = store.load();
         cfg.start_with_windows = is_startup_enabled();
+        let proxy_mgr = WindowsProxyManager::default_manager();
+        // Crash / Task-Manager kill recovery: if a stale baseline from an abrupt termination
+        // is still on disk pointing Windows at a dead local proxy, restore it immediately.
+        if proxy_mgr.baseline_path().is_file() {
+            let _ = proxy_mgr.restore_proxy();
+        }
         Arc::new(Self {
             store,
-            proxy_mgr: WindowsProxyManager::default_manager(),
+            proxy_mgr,
             game_client: GameTunnelClient::default_client(),
             config: Mutex::new(cfg),
             server: Mutex::new(None),

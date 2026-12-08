@@ -58,7 +58,7 @@ impl ProxyServer {
         } else {
             None
         };
-        Arc::new(Self {
+        let srv = Arc::new(Self {
             port: cfg.port,
             live: RwLock::new(LiveConfig {
                 mode: cfg.mode,
@@ -80,7 +80,26 @@ impl ProxyServer {
             shutdown_tx: tx,
             shutdown_rx: rx,
             bound_port: Mutex::new(cfg.port),
-        })
+        });
+        srv.seed_root_strategies_from_cache();
+        srv
+    }
+
+    /// Seeds `root_frag_strategy` and `frag_roots` from persisted `StrategyCache` entries so
+    /// unseen subdomains under already-learned roots (e.g. new Discord/Roblox CDN hosts) skip
+    /// cold strategy racing on first launch without any artificial prewarm requests.
+    fn seed_root_strategies_from_cache(&self) {
+        let entries = self.strategies.learned_frag_entries();
+        if entries.is_empty() {
+            return;
+        }
+        let mut roots = self.frag_roots.lock();
+        let mut root_strats = self.root_frag_strategy.lock();
+        for (host, strat) in entries {
+            let root = root_domain(&host);
+            roots.insert(root.clone());
+            root_strats.entry(root).or_insert(strat);
+        }
     }
 
     pub fn bound_port(&self) -> u16 {
@@ -127,8 +146,14 @@ impl ProxyServer {
     pub fn on_network_change(&self) {
         invalidate_interface_cache();
         let net_id = detect_network_id();
+        self.doh_hosts.lock().clear();
+        self.frag_roots.lock().clear();
+        self.root_frag_strategy.lock().clear();
+        self.tunnel_hosts.lock().clear();
+        self.tunnel_fallback_counts.lock().clear();
+        self.resolver.flush();
         self.strategies.set_network_id(net_id);
-        self.flush_caches(false);
+        self.seed_root_strategies_from_cache();
         let resolver = self.resolver.clone();
         if let Ok(h) = tokio::runtime::Handle::try_current() {
             h.spawn(async move {
@@ -846,5 +871,18 @@ mod tests {
         ));
         assert!(domain_matches_static("rr1---sn.googlevideo.com", STRICT_DIRECT_DOMAINS));
         assert!(!domain_matches_static("discord.com", STRICT_DIRECT_DOMAINS));
+    }
+
+    #[test]
+    fn root_strategy_seeding_inherits_for_unseen_subdomains() {
+        let srv = ProxyServer::new(&AppConfig::default(), false);
+        srv.flush_caches(false);
+        srv.strategies.set("cdn.example-dpi.net", Strategy::TcpFrag, false);
+        srv.seed_root_strategies_from_cache();
+        assert_eq!(
+            srv.root_frag_strategy.lock().get("example-dpi.net").copied(),
+            Some(Strategy::TcpFrag)
+        );
+        assert!(srv.frag_roots.lock().contains("example-dpi.net"));
     }
 }
