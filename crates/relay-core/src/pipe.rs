@@ -170,26 +170,86 @@ pub async fn open_upstream_addr(addr: SocketAddr, timeout: Duration) -> io::Resu
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out"))?
 }
 
-/// Opens an upstream TCP connection to a hostname or IP string (supports Happy Eyeballs multiple IPs).
+/// Opens an upstream TCP connection to a hostname or IP string with:
+/// - Strict shared total deadline (never `N * timeout` sequential stalls!)
+/// - Capped OS DNS lookup (`<= 900 ms`) so slow OS/TUN DNS fails over immediately to pooled DoH
+/// - IPv4-first ordering (prevents IPv6 blackhole stalls on IPv4-only ISPs)
+/// - Staggered Happy Eyeballs race across up to 3 candidate IPs (200 ms stagger)
 pub async fn open_upstream(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return open_upstream_addr(SocketAddr::new(ip, port), timeout).await;
     }
-    let addrs: Vec<SocketAddr> = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timed out"))??
-        .collect();
+
+    let deadline = Instant::now() + timeout;
+    let dns_timeout = timeout.min(Duration::from_millis(900));
+    let mut addrs: Vec<SocketAddr> =
+        tokio::time::timeout(dns_timeout, tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timed out"))??
+            .collect();
     if addrs.is_empty() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no addresses resolved"));
     }
-    let mut last_err = io::Error::new(io::ErrorKind::Other, "connect failed");
-    for addr in addrs.into_iter().take(4) {
-        match open_upstream_addr(addr, timeout).await {
-            Ok(s) => return Ok(s),
-            Err(e) => last_err = e,
+
+    // Prefer IPv4 first (avoids IPv6 connect stalls on IPv4-only networks & binds physical NIC IP_UNICAST_IF)
+    addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+    addrs.dedup();
+    let candidates: Vec<SocketAddr> = addrs.into_iter().take(3).collect();
+
+    if candidates.len() == 1 {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out"));
         }
+        return open_upstream_addr(candidates[0], rem).await;
     }
-    Err(last_err)
+
+    // Happy Eyeballs staggered race within the single shared deadline
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<io::Result<TcpStream>>(candidates.len());
+    let mut handles = Vec::with_capacity(candidates.len());
+    for (idx, addr) in candidates.into_iter().enumerate() {
+        let tx = tx.clone();
+        let h = tokio::spawn(async move {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis(200 * idx as u64)).await;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                let _ = tx
+                    .send(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "upstream connect timed out",
+                    )))
+                    .await;
+                return;
+            }
+            let res = open_upstream_addr(addr, rem).await;
+            let _ = tx.send(res).await;
+        });
+        handles.push(h);
+    }
+    drop(tx);
+
+    let mut last_err = io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out");
+    let wait_res = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
+        while let Some(res) = rx.recv().await {
+            match res {
+                Ok(s) => return Ok(s),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    })
+    .await;
+
+    for h in handles {
+        h.abort();
+    }
+
+    match wait_res {
+        Ok(res) => res,
+        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out")),
+    }
 }
 
 /// Bidirectional zero-allocation stream bridge with telemetry accounting and optional
@@ -260,4 +320,23 @@ pub async fn bridge_streams(
 
     let (_, stalled) = tokio::join!(c2u, u2c);
     stalled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn open_upstream_respects_shared_deadline() {
+        // RFC 5737 TEST-NET-1 blackhole IP: should fail strictly within timeout (never N * timeout)
+        let t0 = Instant::now();
+        let res = open_upstream("192.0.2.1", 443, Duration::from_millis(350)).await;
+        let elapsed = t0.elapsed();
+        assert!(res.is_err());
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "open_upstream exceeded deadline: {:?}",
+            elapsed
+        );
+    }
 }

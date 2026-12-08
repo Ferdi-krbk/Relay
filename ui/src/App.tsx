@@ -100,8 +100,11 @@ export default function App() {
   const [copiedEndpoint, setCopiedEndpoint] = useState(false);
   const [peakBps, setPeakBps] = useState(inTauri ? 0 : 16_400_000);
 
-  // Cinema choreography states
-  const [showIntro, setShowIntro] = useState(inTauri);
+  // Cinema choreography states (skip splash intro when reopening from system tray)
+  const isReopen =
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("reopen") === "1";
+  const [showIntro, setShowIntro] = useState(inTauri && !isReopen);
   const [isHiding, setIsHiding] = useState(false);
   const [rippleKey, setRippleKey] = useState(0);
   const wasConnectedRef = useRef(!inTauri);
@@ -136,7 +139,8 @@ export default function App() {
       })
       .catch(() => {});
 
-    const introTimer = setTimeout(() => setShowIntro(false), 880);
+    const introTimer = isReopen ? null : setTimeout(() => setShowIntro(false), 880);
+    const unlistenShownPromise = listen("relay://shown", () => setIsHiding(false));
     const unlistenPromise = listen<ServiceStatus>("relay://status", (event) => {
       const next = event.payload;
       setStatus(next);
@@ -152,10 +156,11 @@ export default function App() {
     });
 
     return () => {
-      clearTimeout(introTimer);
+      if (introTimer) clearTimeout(introTimer);
       unlistenPromise.then((u) => u());
+      unlistenShownPromise.then((u) => u());
     };
-  }, [inTauri]);
+  }, [inTauri, isReopen]);
 
   useEffect(() => {
     if (tab === 2 && inTauri) {

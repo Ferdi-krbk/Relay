@@ -143,12 +143,18 @@ pub fn build_singbox_config(apps: &[String], socks_port: u16) -> Value {
             "default_domain_resolver": "local",
             "rules": [
                 {
+                    "action": "sniff"
+                },
+                {
                     "process_name": SELF_PROCESSES,
                     "action": "route",
                     "outbound": "direct"
                 },
                 {
-                    "process_name": clean_apps,
+                    "protocol": "dns",
+                    "action": "hijack-dns"
+                },
+                {
                     "port": 53,
                     "action": "hijack-dns"
                 },
@@ -748,10 +754,16 @@ mod tests {
         assert!(excludes.iter().any(|v| v == "162.159.192.0/21"));
         assert!(excludes.iter().any(|v| v == "1.1.1.1/32"));
         assert_eq!(cfg["route"]["final"], "direct");
-        assert_eq!(cfg["route"]["rules"][0]["outbound"], "direct");
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r["action"] == "sniff"));
+        assert!(rules.iter().any(|r| r["action"] == "hijack-dns" && r["protocol"] == "dns"));
+        assert!(rules.iter().any(|r| r["outbound"] == "direct" && r["process_name"].is_array()));
+        let game_rule = rules
+            .iter()
+            .find(|r| r["outbound"] == "usque-socks")
+            .expect("game route rule");
+        assert_eq!(game_rule["process_name"].as_array().unwrap().len(), 2);
         assert_eq!(cfg["outbounds"][1]["server_port"], GAME_SOCKS_SHIM_PORT);
-        let apps = cfg["route"]["rules"][3]["process_name"].as_array().unwrap();
-        assert_eq!(apps.len(), 2);
     }
 
     #[tokio::test]

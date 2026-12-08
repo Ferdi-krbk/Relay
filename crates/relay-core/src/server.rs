@@ -235,11 +235,13 @@ impl ProxyServer {
 
     async fn handle_client(self: Arc<Self>, mut client: TcpStream) {
         tune_tcp_stream(&client);
-        let started = Instant::now();
 
         let Ok((req_bytes, trailing)) = read_http_head_buffered(&mut client).await else {
             return;
         };
+        // Start timing ONLY after the browser actually sends its CONNECT/HTTP request
+        // (excludes idle pre-opened proxy sockets held in Chrome's connection pool).
+        let started = Instant::now();
         let first_line = req_bytes
             .split(|&b| b == b'\n')
             .next()

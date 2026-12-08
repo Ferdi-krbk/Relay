@@ -26,6 +26,7 @@ struct TrayHandles {
 struct AppState {
     service: Arc<RelayService>,
     quitting: AtomicBool,
+    opening_window: AtomicBool,
     tray_items: OnceLock<TrayHandles>,
 }
 
@@ -47,24 +48,56 @@ fn sync_tray_labels(state: &AppState) {
     let _ = items.quit.set_text(if is_en { "Quit" } else { "Çıkış" });
 }
 
-fn open_or_focus_main_window(app: &AppHandle) {
+fn focus_window_front(win: &tauri::WebviewWindow) {
+    let _ = win.unminimize();
+    let _ = win.show();
+    let _ = win.set_always_on_top(true);
+    let _ = win.set_always_on_top(false);
+    let _ = win.set_focus();
+}
+
+/// Opens or focuses the main window safely OFF the Win32 tray callback thread.
+/// In Tauri v2 on Windows, calling `WebviewWindowBuilder::build()` synchronously inside
+/// `on_tray_icon_event` / `on_menu_event` deadlocks WebView2 COM STA creation!
+fn open_or_focus_main_window(app: &AppHandle, is_reopen: bool) {
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
+        let _ = app.emit("relay://shown", ());
+        focus_window_front(&win);
         return;
     }
 
-    let _ = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("Relay")
-        .inner_size(700.0, 468.0)
-        .resizable(false)
-        .decorations(false)
-        .transparent(true)
-        .shadow(false)
-        .center()
-        .visible(true)
-        .build();
+    let st = app.state::<AppState>();
+    if st
+        .opening_window
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let url = if is_reopen {
+            "index.html?reopen=1"
+        } else {
+            "index.html"
+        };
+        let built = WebviewWindowBuilder::new(&handle, "main", WebviewUrl::App(url.into()))
+            .title("Relay")
+            .inner_size(700.0, 468.0)
+            .resizable(false)
+            .decorations(false)
+            .transparent(true)
+            .shadow(false)
+            .center()
+            .visible(true)
+            .build();
+        if let Ok(win) = built {
+            focus_window_front(&win);
+        }
+        let st = handle.state::<AppState>();
+        st.opening_window.store(false, Ordering::Release);
+    });
 }
 
 /// Pure Win32 Single-Instance Mutex guard (`Local\RelayV3SingleInstance`).
@@ -247,12 +280,18 @@ async fn check_updates(state: State<'_, AppState>) -> Result<UpdateInfo, String>
     state.service.check_updates().await
 }
 
-/// Lazy WebView2 tray hide: destroys the WebView2 window so background RAM drops to ~12-15 MB.
+/// Lazy WebView2 tray hide: returns immediately so WebView2's JS IPC finishes cleanly,
+/// then destroys the WebView2 window off the IPC stack so background RAM drops to ~15 MB
+/// without COM teardown stalls.
 #[tauri::command]
-fn hide_to_tray(app: AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.close();
-    }
+async fn hide_to_tray(app: AppHandle) {
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        if let Some(win) = handle.get_webview_window("main") {
+            let _ = win.destroy();
+        }
+    });
 }
 
 #[tauri::command]
@@ -357,6 +396,7 @@ fn main() {
     let state = AppState {
         service: service.clone(),
         quitting: AtomicBool::new(false),
+        opening_window: AtomicBool::new(false),
         tray_items: OnceLock::new(),
     };
 
@@ -400,18 +440,22 @@ fn main() {
                 .tooltip("Relay")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
+                .on_tray_icon_event(|tray, event| match event {
+                    TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
                         ..
-                    } = event
-                    {
-                        open_or_focus_main_window(tray.app_handle());
                     }
+                    | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } => {
+                        open_or_focus_main_window(tray.app_handle(), true);
+                    }
+                    _ => {}
                 })
                 .on_menu_event(|app, event| match event.id().as_ref() {
-                    "open" => open_or_focus_main_window(app),
+                    "open" => open_or_focus_main_window(app, true),
                     "toggle" => {
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
@@ -455,7 +499,7 @@ fn main() {
                             let mut buf = [0u8; 32];
                             if let Ok(n) = s.read(&mut buf).await {
                                 if buf[..n].starts_with(b"SHOW") {
-                                    open_or_focus_main_window(&wake_handle);
+                                    open_or_focus_main_window(&wake_handle, true);
                                     let _ = s.write_all(b"OK\n").await;
                                 }
                             }
@@ -477,7 +521,7 @@ fn main() {
 
             // Lazy WebView2: only spawn the window if NOT started with --minimized
             if !start_minimized {
-                open_or_focus_main_window(app.handle());
+                open_or_focus_main_window(app.handle(), false);
             }
 
             // Live telemetry push ONLY when the window is open (0% idle CPU in tray!)

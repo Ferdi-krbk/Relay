@@ -8,7 +8,7 @@
 
 **Relay v3** is a native Windows desktop **adaptive DPI-bypass proxy & per-app Split-TUN controller** rewritten from the ground up in **Rust (`tokio`)** and **Tauri v2** (with a React + TypeScript + Tailwind UI).
 
-> The previous Python / PySide6 v2 codebase remains preserved on the `main` branch.
+> The previous Python / PySide6 v2 codebase remains preserved on the [`v2-python`](https://github.com/Ferdi-krbk/Relay/tree/v2-python) branch.
 
 ---
 

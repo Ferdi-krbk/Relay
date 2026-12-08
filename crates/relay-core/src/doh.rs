@@ -62,10 +62,14 @@ impl DohResolver {
     pub fn new(enabled: bool, ipv6_enabled: bool) -> Self {
         let client = reqwest::Client::builder()
             .no_proxy()
-            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_idle_timeout(Duration::from_secs(45))
             .pool_max_idle_per_host(4)
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(4))
+            .tcp_keepalive(Duration::from_secs(15))
+            .http2_keep_alive_interval(Some(Duration::from_secs(20)))
+            .http2_keep_alive_timeout(Duration::from_secs(5))
+            .http2_keep_alive_while_idle(true)
+            .connect_timeout(Duration::from_millis(1500))
+            .timeout(Duration::from_millis(2200))
             .build()
             .expect("reqwest DoH client");
 
