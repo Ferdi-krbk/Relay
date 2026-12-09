@@ -137,13 +137,38 @@ impl ProxyServer {
         self.note_tunnel_fallback_at(hostname, Instant::now());
     }
 
-    fn note_tunnel_fallback_at(&self, hostname: &str, _now: Instant) {
+    fn note_tunnel_fallback_at(&self, hostname: &str, now: Instant) {
         // Never lock an already-proven DIRECT host (e.g. fafda.to under heavy download load) into tunnel mode.
         if self.direct_hosts.lock().contains(hostname) {
             return;
         }
-        // For a host that has NEVER succeeded DIRECT in this session, promote immediately into
-        // session-only tunnel_hosts so the 2nd request / F5 skips the hedge delay and opens at raw tunnel RTT.
+        let root = root_domain(hostname);
+        // If this root domain already works via TCP/TLS fragment on this network (e.g. roblox.com on Eduroam),
+        // require 2 spaced failures (>= 5s apart) before locking a subdomain into tunnel_hosts so a single slow
+        // handshake never traps a working TCP host inside a throttled UDP tunnel.
+        if self.frag_roots.lock().contains(&root) {
+            let count = {
+                let mut map = self.tunnel_fallback_counts.lock();
+                match map.get_mut(hostname) {
+                    Some((cnt, last_at)) => {
+                        if now.saturating_duration_since(*last_at) >= Duration::from_secs(5) {
+                            *cnt += 1;
+                            *last_at = now;
+                        }
+                        *cnt
+                    }
+                    None => {
+                        map.insert(hostname.to_string(), (1, now));
+                        1
+                    }
+                }
+            };
+            if count < 2 {
+                return;
+            }
+        }
+        // For a host whose root hasn't worked via DIRECT or TCP/TLS fragment, promote immediately into
+        // session-only tunnel_hosts so repeat requests skip the hedge delay and open at raw tunnel RTT.
         self.tunnel_hosts.lock().insert(hostname.to_string());
         self.strategies.set(hostname, Strategy::Tunnel, false);
     }
@@ -253,7 +278,7 @@ impl ProxyServer {
         } else {
             hostname.to_string()
         };
-        match open_socks5_upstream(t.host(), t.port(), &target, port, Duration::from_secs(9)).await {
+        match open_socks5_upstream(t.host(), t.port(), &target, port, Duration::from_millis(3500)).await {
             Ok(s) => {
                 self.tunnel_failures.store(0, Ordering::Relaxed);
                 Ok(s)
@@ -523,7 +548,7 @@ impl ProxyServer {
         } else if is_known_direct {
             Duration::from_millis(3200)
         } else {
-            Duration::from_millis(1800)
+            Duration::from_millis(3000)
         };
 
         let mut via_tunnel = false;
@@ -645,23 +670,74 @@ impl ProxyServer {
                 &hostname,
                 Duration::ZERO,
                 Strategy::Tunnel,
-                Duration::from_millis(7500),
+                Duration::from_millis(4500),
             )
             .await
             {
                 Ok((u, resp)) => (u, resp, Strategy::Tunnel),
                 Err(_) => {
-                    let retry_u = self.open_tunnel(&hostname, port).await?;
-                    let (u, resp) = exchange_hello(
-                        retry_u,
-                        &hello,
-                        &hostname,
-                        Duration::ZERO,
-                        Strategy::Tunnel,
-                        Duration::from_millis(7500),
-                    )
-                    .await?;
-                    (u, resp, Strategy::Tunnel)
+                    // Tunnel stalled (e.g. campus firewall throttling UDP/MASQUE): evict from tunnel_hosts
+                    // and fall back to DoH + TCP fragment instead of hanging on a dead tunnel.
+                    self.tunnel_hosts.lock().remove(&hostname);
+                    self.strategies.invalidate(&hostname);
+                    let mut fallback_target = hostname.clone();
+                    if self.resolver.is_enabled() {
+                        if let Some(ip) = self.resolver.resolve(&hostname).await {
+                            let ip_s = ip.to_string();
+                            resolved_ip = Some(ip_s.clone());
+                            fallback_target = ip_s;
+                            self.doh_hosts.lock().insert(hostname.clone());
+                        }
+                    }
+                    let delay = Duration::from_millis(preset.delay_ms);
+                    let race_delay = Duration::from_millis(preset.race_delay_ms);
+                    if let Ok(fresh) = open_upstream(&fallback_target, port, Duration::from_millis(2500)).await {
+                        if let Ok((u, resp, strat)) = race_client_hello(
+                            fresh,
+                            hello.clone(),
+                            hostname.clone(),
+                            fallback_target,
+                            port,
+                            RaceOptions {
+                                delay,
+                                race_delay,
+                                prefer_tls_records: preset.prefer_tls_records,
+                                race_both: preset.race_both,
+                                force_fragment: true,
+                                hello_timeout: Duration::from_millis(3000),
+                                connect_timeout: Duration::from_millis(2500),
+                            },
+                        )
+                        .await
+                        {
+                            self.strategies.set(&hostname, strat, strat != Strategy::Direct);
+                            (u, resp, strat)
+                        } else {
+                            let retry_u = self.open_tunnel(&hostname, port).await?;
+                            let (u, resp) = exchange_hello(
+                                retry_u,
+                                &hello,
+                                &hostname,
+                                Duration::ZERO,
+                                Strategy::Tunnel,
+                                Duration::from_millis(6000),
+                            )
+                            .await?;
+                            (u, resp, Strategy::Tunnel)
+                        }
+                    } else {
+                        let retry_u = self.open_tunnel(&hostname, port).await?;
+                        let (u, resp) = exchange_hello(
+                            retry_u,
+                            &hello,
+                            &hostname,
+                            Duration::ZERO,
+                            Strategy::Tunnel,
+                            Duration::from_millis(6000),
+                        )
+                        .await?;
+                        (u, resp, Strategy::Tunnel)
+                    }
                 }
             }
         } else {
@@ -941,7 +1017,7 @@ async fn read_http_head_buffered(stream: &mut TcpStream) -> io::Result<(Vec<u8>,
 
 /// Computes the adaptive speculative-tunnel stagger delay from observed TCP connect RTT.
 /// Fast fiber (~30 ms RTT) hedges at 1.1 s; slower campus/mobile (~350 ms RTT) waits up to 1.7 s
-/// so normal slow sites finish cleanly via DIRECT/DPI without false tunnel switches.
+/// so working DIRECT/DPI sites finish cleanly without waiting on sequential timeouts.
 fn compute_hedge_delay(connect_rtt: Duration) -> Duration {
     Duration::from_millis((connect_rtt.as_millis() as u64 * 4).clamp(1100, 1700))
 }

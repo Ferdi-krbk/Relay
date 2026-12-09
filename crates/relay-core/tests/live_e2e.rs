@@ -181,3 +181,87 @@ fn live_win32_physical_nic_and_running_apps() {
     );
     assert!(t0.elapsed().as_millis() < 200);
 }
+
+#[tokio::test]
+#[ignore]
+async fn live_roblox_4x_f5_stress_with_tunnel() {
+    init_crypto();
+
+    let mut cfg = AppConfig::default();
+    cfg.port = 0;
+    cfg.doh_enabled = true;
+    cfg.ipv6_happy_eyeballs = true;
+
+    let srv = ProxyServer::new(&cfg, true);
+    let port = srv.clone().start_and_serve().await.expect("start proxy");
+    for _ in 0..20 {
+        if srv.snapshot().tunnel_ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    srv.flush_caches(false);
+    println!(
+        "[STRESS] Proxy 127.0.0.1:{port} tunnel_ready={}",
+        srv.snapshot().tunnel_ready
+    );
+
+    let urls = [
+        "https://www.roblox.com/",
+        "https://apis.roblox.com/",
+        "https://presence.roblox.com/",
+        "https://friends.roblox.com/",
+        "https://thumbnails.roblox.com/",
+    ];
+
+    let mut prev_tcp = 0u64;
+    let mut prev_tun = 0u64;
+    for round in 1..=4 {
+        let mut handles = Vec::new();
+        for &u in &urls {
+            let p = port;
+            handles.push(tokio::spawn(async move {
+                let client = reqwest::Client::builder()
+                    .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{p}")).unwrap())
+                    .connect_timeout(Duration::from_secs(8))
+                    .timeout(Duration::from_secs(10))
+                    .build()
+                    .unwrap();
+                let t0 = Instant::now();
+                let res = client.get(u).send().await;
+                let ms = t0.elapsed().as_millis();
+                match res {
+                    Ok(r) => Ok((u, r.status().as_u16(), ms)),
+                    Err(e) => Err((u, e.to_string(), ms)),
+                }
+            }));
+        }
+        println!("--- F5 ROUND {round} ---");
+        for h in handles {
+            match h.await.unwrap() {
+                Ok((u, code, ms)) => println!("  [OK]  {u:<32} HTTP {code} in {ms}ms"),
+                Err((u, e, ms)) => panic!("Round {round} FAILED {u} in {ms}ms: {e}"),
+            }
+        }
+        let s = srv.snapshot();
+        println!(
+            "  => round delta: tcp_frag=+{} tunnel=+{}",
+            s.tcp_frag_count - prev_tcp,
+            s.tunnel_count - prev_tun
+        );
+        prev_tcp = s.tcp_frag_count;
+        prev_tun = s.tunnel_count;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
+
+    let snap = srv.snapshot();
+    println!(
+        "[STRESS SUMMARY] total={} tcp_frag={} tls={} tunnel={} direct={}",
+        snap.total_connections,
+        snap.tcp_frag_count,
+        snap.tls_record_count,
+        snap.tunnel_count,
+        snap.direct_count
+    );
+    srv.stop();
+}
