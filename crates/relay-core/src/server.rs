@@ -39,10 +39,11 @@ pub struct ProxyServer {
     tunnel_restarting: AtomicBool,
     tunnel_failures: AtomicU32,
     doh_hosts: Mutex<HashSet<String>>,
+    direct_hosts: Mutex<HashSet<String>>,
     frag_roots: Mutex<HashSet<String>>,
     root_frag_strategy: Mutex<HashMap<String, Strategy>>,
     tunnel_hosts: Mutex<HashSet<String>>,
-    tunnel_fallback_counts: Mutex<HashMap<String, u32>>,
+    tunnel_fallback_counts: Mutex<HashMap<String, (u32, Instant)>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     bound_port: Mutex<u16>,
@@ -73,6 +74,7 @@ impl ProxyServer {
             tunnel_restarting: AtomicBool::new(false),
             tunnel_failures: AtomicU32::new(0),
             doh_hosts: Mutex::new(HashSet::new()),
+            direct_hosts: Mutex::new(HashSet::new()),
             frag_roots: Mutex::new(HashSet::new()),
             root_frag_strategy: Mutex::new(HashMap::new()),
             tunnel_hosts: Mutex::new(HashSet::new()),
@@ -123,6 +125,7 @@ impl ProxyServer {
         invalidate_interface_cache();
         self.strategies.clear(clear_persisted);
         self.doh_hosts.lock().clear();
+        self.direct_hosts.lock().clear();
         self.frag_roots.lock().clear();
         self.root_frag_strategy.lock().clear();
         self.tunnel_hosts.lock().clear();
@@ -131,11 +134,30 @@ impl ProxyServer {
     }
 
     fn note_tunnel_fallback(&self, hostname: &str) {
+        self.note_tunnel_fallback_at(hostname, Instant::now());
+    }
+
+    fn note_tunnel_fallback_at(&self, hostname: &str, now: Instant) {
+        // Never lock an already-proven DIRECT host into permanent tunnel mode due to transient load spikes.
+        if self.direct_hosts.lock().contains(hostname) {
+            return;
+        }
         let count = {
             let mut map = self.tunnel_fallback_counts.lock();
-            let entry = map.entry(hostname.to_string()).or_insert(0);
-            *entry += 1;
-            *entry
+            match map.get_mut(hostname) {
+                Some((cnt, last_at)) => {
+                    // Coalesce parallel burst timeouts (e.g. download manager opening 16 connections at once).
+                    if now.saturating_duration_since(*last_at) >= Duration::from_secs(5) {
+                        *cnt += 1;
+                        *last_at = now;
+                    }
+                    *cnt
+                }
+                None => {
+                    map.insert(hostname.to_string(), (1, now));
+                    1
+                }
+            }
         };
         if count >= 3 {
             self.tunnel_hosts.lock().insert(hostname.to_string());
@@ -147,6 +169,7 @@ impl ProxyServer {
         invalidate_interface_cache();
         let net_id = detect_network_id();
         self.doh_hosts.lock().clear();
+        self.direct_hosts.lock().clear();
         self.frag_roots.lock().clear();
         self.root_frag_strategy.lock().clear();
         self.tunnel_hosts.lock().clear();
@@ -510,7 +533,9 @@ impl ProxyServer {
         });
         let tunnel_available = self.tunnel_ready.load(Ordering::Relaxed);
         let is_strict_direct = domain_matches_static(&hostname, STRICT_DIRECT_DOMAINS);
-        let connect_timeout = if tunnel_available && !is_strict_direct {
+        let is_known_direct =
+            cached == Some(Strategy::Direct) || self.direct_hosts.lock().contains(&hostname);
+        let connect_timeout = if tunnel_available && !is_strict_direct && !is_known_direct {
             Duration::from_millis(2200)
         } else {
             Duration::from_secs(6)
@@ -603,6 +628,9 @@ impl ProxyServer {
         if !is_tls {
             let mut u = upstream;
             u.write_all(&hello).await?;
+            if !via_tunnel {
+                self.direct_hosts.lock().insert(hostname.clone());
+            }
             let strat = if via_tunnel { "tunnel" } else { "direct" };
             let latency_ms = (pre_hello_elapsed + tls_started.elapsed()).as_millis() as u64;
             self.telemetry.record_event(
@@ -617,10 +645,10 @@ impl ProxyServer {
         }
 
         let tunnel_now = self.tunnel_ready.load(Ordering::Relaxed);
-        let hello_timeout = if tunnel_now {
+        let hello_timeout = if tunnel_now && !is_strict_direct && !is_known_direct {
             Duration::from_millis((connect_rtt.as_millis() as u64 * 8).clamp(1000, 2200))
         } else {
-            Duration::from_secs(4)
+            Duration::from_secs(5)
         };
 
         let (final_upstream, first_resp, used_strategy) = if via_tunnel {
@@ -705,7 +733,9 @@ impl ProxyServer {
             match handshake_res {
                 Ok((u, resp, strat)) => {
                     self.tunnel_fallback_counts.lock().remove(&hostname);
-                    if strat != Strategy::Direct {
+                    if strat == Strategy::Direct {
+                        self.direct_hosts.lock().insert(hostname.clone());
+                    } else {
                         self.frag_roots.lock().insert(root.clone());
                         self.root_frag_strategy.lock().insert(root.clone(), strat);
                     }
@@ -794,6 +824,7 @@ impl ProxyServer {
             && self.tunnel_ready.load(Ordering::Relaxed)
             && self.frag_roots.lock().is_empty()
             && first_resp_len < 200
+            && !is_known_direct
             && !domain_matches_static(&hostname, STRICT_DIRECT_DOMAINS)
         {
             Some(Duration::from_millis(4500))
@@ -851,15 +882,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tunnel_promotion_requires_three_consecutive_fallbacks() {
+    fn tunnel_promotion_requires_three_spaced_fallbacks_and_never_locks_direct_hosts() {
         let srv = ProxyServer::new(&AppConfig::default(), false);
-        srv.note_tunnel_fallback("example.org");
-        assert!(!srv.tunnel_hosts.lock().contains("example.org"));
-        srv.note_tunnel_fallback("example.org");
-        assert!(!srv.tunnel_hosts.lock().contains("example.org"));
-        srv.note_tunnel_fallback("example.org");
-        assert!(srv.tunnel_hosts.lock().contains("example.org"));
-        assert_eq!(srv.strategies.get("example.org"), Some(Strategy::Tunnel));
+        let t0 = Instant::now();
+
+        // Parallel burst of 5 timeouts in the same second counts as only 1 failure
+        for _ in 0..5 {
+            srv.note_tunnel_fallback_at("cdn.example.org", t0);
+        }
+        assert!(!srv.tunnel_hosts.lock().contains("cdn.example.org"));
+
+        // 2nd and 3rd spaced failures (>= 5s apart) promote to tunnel
+        srv.note_tunnel_fallback_at("cdn.example.org", t0 + Duration::from_secs(6));
+        assert!(!srv.tunnel_hosts.lock().contains("cdn.example.org"));
+        srv.note_tunnel_fallback_at("cdn.example.org", t0 + Duration::from_secs(12));
+        assert!(srv.tunnel_hosts.lock().contains("cdn.example.org"));
+        assert_eq!(srv.strategies.get("cdn.example.org"), Some(Strategy::Tunnel));
+
+        // A host already proven DIRECT is NEVER locked into tunnel_hosts
+        srv.direct_hosts.lock().insert("fafda.to".to_string());
+        srv.note_tunnel_fallback_at("fafda.to", t0);
+        srv.note_tunnel_fallback_at("fafda.to", t0 + Duration::from_secs(6));
+        srv.note_tunnel_fallback_at("fafda.to", t0 + Duration::from_secs(12));
+        assert!(!srv.tunnel_hosts.lock().contains("fafda.to"));
     }
 
     #[test]
