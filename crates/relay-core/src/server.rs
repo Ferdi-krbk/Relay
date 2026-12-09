@@ -536,7 +536,7 @@ impl ProxyServer {
         let is_known_direct =
             cached == Some(Strategy::Direct) || self.direct_hosts.lock().contains(&hostname);
         let connect_timeout = if tunnel_available && !is_strict_direct && !is_known_direct {
-            Duration::from_millis(2200)
+            Duration::from_millis(1800)
         } else {
             Duration::from_secs(6)
         };
@@ -684,120 +684,200 @@ impl ProxyServer {
                     .race_delay_ms
                     .max((connect_rtt.as_millis() as u64 * 5 / 2).min(550)),
             );
+            let can_hedge = tunnel_now && !is_strict_direct && !is_known_direct;
+            let hedge_delay = compute_hedge_delay(connect_rtt);
+            let early_tunnel = Arc::new(tokio::sync::Notify::new());
+            let early_tunnel_rx = early_tunnel.clone();
 
-            let handshake_res = if let Some(cached_strat) = cached.filter(|&s| s != Strategy::Tunnel) {
-                match exchange_hello(upstream, &hello, &hostname, delay, cached_strat, hello_timeout).await {
-                    Ok((u, resp)) => Ok((u, resp, cached_strat)),
-                    Err(_) => {
-                        self.strategies.invalidate(&hostname);
-                        let fresh = open_upstream(&target_host, port, connect_timeout).await?;
-                        race_client_hello(
-                            fresh,
-                            hello.clone(),
-                            hostname.clone(),
-                            target_host.clone(),
-                            port,
-                            RaceOptions {
-                                delay,
-                                race_delay,
-                                prefer_tls_records: preset.prefer_tls_records,
-                                race_both: preset.race_both,
-                                force_fragment: force_frag,
-                                hello_timeout,
-                                connect_timeout,
-                            },
-                        )
-                        .await
+            let resolved_ip_initial = resolved_ip.clone();
+            let primary_fut = async {
+                let mut local_resolved_ip = resolved_ip_initial;
+                let handshake_res = if let Some(cached_strat) = cached.filter(|&s| s != Strategy::Tunnel) {
+                    match exchange_hello(upstream, &hello, &hostname, delay, cached_strat, hello_timeout).await {
+                        Ok((u, resp)) => Ok((u, resp, cached_strat)),
+                        Err(_) => {
+                            self.strategies.invalidate(&hostname);
+                            match open_upstream(&target_host, port, connect_timeout).await {
+                                Ok(fresh) => {
+                                    race_client_hello(
+                                        fresh,
+                                        hello.clone(),
+                                        hostname.clone(),
+                                        target_host.clone(),
+                                        port,
+                                        RaceOptions {
+                                            delay,
+                                            race_delay,
+                                            prefer_tls_records: preset.prefer_tls_records,
+                                            race_both: preset.race_both,
+                                            force_fragment: force_frag,
+                                            hello_timeout,
+                                            connect_timeout,
+                                        },
+                                    )
+                                    .await
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                    }
+                } else {
+                    race_client_hello(
+                        upstream,
+                        hello.clone(),
+                        hostname.clone(),
+                        target_host.clone(),
+                        port,
+                        RaceOptions {
+                            delay,
+                            race_delay,
+                            prefer_tls_records: preset.prefer_tls_records,
+                            race_both: preset.race_both,
+                            force_fragment: force_frag,
+                            hello_timeout,
+                            connect_timeout,
+                        },
+                    )
+                    .await
+                };
+
+                match handshake_res {
+                    Ok((u, resp, strat)) => Ok((u, resp, strat, local_resolved_ip)),
+                    Err(first_err) => {
+                        if local_resolved_ip.is_none() && self.resolver.is_enabled() {
+                            if let Some(ip) = self.resolver.resolve(&hostname).await {
+                                let ip_s = ip.to_string();
+                                if let Ok(fresh) = open_upstream(&ip_s, port, connect_timeout).await {
+                                    if let Ok((u, resp, strat)) = race_client_hello(
+                                        fresh,
+                                        hello.clone(),
+                                        hostname.clone(),
+                                        ip_s.clone(),
+                                        port,
+                                        RaceOptions {
+                                            delay,
+                                            race_delay,
+                                            prefer_tls_records: preset.prefer_tls_records,
+                                            race_both: preset.race_both,
+                                            force_fragment: true,
+                                            hello_timeout,
+                                            connect_timeout,
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        local_resolved_ip = Some(ip_s);
+                                        return Ok((u, resp, strat, local_resolved_ip));
+                                    }
+                                }
+                            }
+                        }
+                        early_tunnel.notify_one();
+                        Err(first_err)
                     }
                 }
-            } else {
-                race_client_hello(
-                    upstream,
-                    hello.clone(),
-                    hostname.clone(),
-                    target_host.clone(),
-                    port,
-                    RaceOptions {
-                        delay,
-                        race_delay,
-                        prefer_tls_records: preset.prefer_tls_records,
-                        race_both: preset.race_both,
-                        force_fragment: force_frag,
-                        hello_timeout,
-                        connect_timeout,
-                    },
-                )
-                .await
             };
 
-            match handshake_res {
-                Ok((u, resp, strat)) => {
-                    self.tunnel_fallback_counts.lock().remove(&hostname);
-                    if strat == Strategy::Direct {
-                        self.direct_hosts.lock().insert(hostname.clone());
-                    } else {
-                        self.frag_roots.lock().insert(root.clone());
-                        self.root_frag_strategy.lock().insert(root.clone(), strat);
+            let hedge_fut = async {
+                if !can_hedge {
+                    std::future::pending::<io::Result<(TcpStream, Vec<u8>)>>().await
+                } else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(hedge_delay) => {}
+                        _ = early_tunnel_rx.notified() => {}
                     }
-                    let persist = strat != Strategy::Direct
-                        && (force_frag || self.doh_hosts.lock().contains(&hostname));
-                    self.strategies.set(&hostname, strat, persist);
-                    (u, resp, strat)
+                    let tun = self.open_tunnel(&hostname, port).await?;
+                    exchange_hello(
+                        tun,
+                        &hello,
+                        &hostname,
+                        Duration::ZERO,
+                        Strategy::Tunnel,
+                        Duration::from_millis(7500),
+                    )
+                    .await
                 }
-                Err(first_err) => {
-                    let mut doh_won = None;
-                    if resolved_ip.is_none() && self.resolver.is_enabled() {
-                        if let Some(ip) = self.resolver.resolve(&hostname).await {
-                            let ip_s = ip.to_string();
-                            if let Ok(fresh) = open_upstream(&ip_s, port, connect_timeout).await {
-                                if let Ok((u, resp, strat)) = race_client_hello(
-                                    fresh,
-                                    hello.clone(),
-                                    hostname.clone(),
-                                    ip_s.clone(),
-                                    port,
-                                    RaceOptions {
-                                        delay,
-                                        race_delay,
-                                        prefer_tls_records: preset.prefer_tls_records,
-                                        race_both: preset.race_both,
-                                        force_fragment: true,
-                                        hello_timeout,
-                                        connect_timeout,
-                                    },
-                                )
-                                .await
-                                {
-                                    resolved_ip = Some(ip_s);
-                                    self.doh_hosts.lock().insert(hostname.clone());
-                                    self.strategies.set(&hostname, strat, strat != Strategy::Direct);
-                                    doh_won = Some((u, resp, strat));
+            };
+
+            tokio::pin!(primary_fut);
+            tokio::pin!(hedge_fut);
+
+            let race_winner: io::Result<(TcpStream, Vec<u8>, Strategy, Option<String>)> = if can_hedge {
+                let mut primary_done = false;
+                let mut hedge_done = false;
+                let mut primary_err: Option<io::Error> = None;
+                let mut hedge_err: Option<io::Error> = None;
+                loop {
+                    tokio::select! {
+                        res = &mut primary_fut, if !primary_done => {
+                            primary_done = true;
+                            match res {
+                                Ok(ok) => break Ok(ok),
+                                Err(e) => {
+                                    primary_err = Some(e);
+                                    if hedge_done {
+                                        break Err(primary_err.unwrap_or_else(|| hedge_err.unwrap()));
+                                    }
+                                }
+                            }
+                        }
+                        res = &mut hedge_fut, if !hedge_done => {
+                            hedge_done = true;
+                            match res {
+                                Ok((u, resp)) => break Ok((u, resp, Strategy::Tunnel, resolved_ip.clone())),
+                                Err(e) => {
+                                    hedge_err = Some(e);
+                                    if primary_done {
+                                        break Err(primary_err.unwrap_or_else(|| hedge_err.unwrap()));
+                                    }
                                 }
                             }
                         }
                     }
-
-                    if let Some(won) = doh_won {
-                        self.tunnel_fallback_counts.lock().remove(&hostname);
-                        won
-                    } else if !is_strict_direct && self.tunnel_ready.load(Ordering::Relaxed) {
-                        let tun = self.open_tunnel(&hostname, port).await?;
-                        let (u, resp) = exchange_hello(
-                            tun,
-                            &hello,
-                            &hostname,
-                            Duration::ZERO,
-                            Strategy::Tunnel,
-                            Duration::from_millis(7500),
-                        )
-                        .await?;
-                        self.note_tunnel_fallback(&hostname);
-                        (u, resp, Strategy::Tunnel)
-                    } else {
-                        return Err(first_err);
+                }
+            } else {
+                match primary_fut.await {
+                    Ok(ok) => Ok(ok),
+                    Err(first_err) => {
+                        if !is_strict_direct && self.tunnel_ready.load(Ordering::Relaxed) {
+                            let tun = self.open_tunnel(&hostname, port).await?;
+                            let (u, resp) = exchange_hello(
+                                tun,
+                                &hello,
+                                &hostname,
+                                Duration::ZERO,
+                                Strategy::Tunnel,
+                                Duration::from_millis(7500),
+                            )
+                            .await?;
+                            Ok((u, resp, Strategy::Tunnel, resolved_ip.clone()))
+                        } else {
+                            Err(first_err)
+                        }
                     }
                 }
+            };
+
+            let (u, resp, strat, final_resolved_ip) = race_winner?;
+            if final_resolved_ip.is_some() && resolved_ip.is_none() {
+                resolved_ip = final_resolved_ip;
+                self.doh_hosts.lock().insert(hostname.clone());
             }
+            if strat == Strategy::Tunnel {
+                self.note_tunnel_fallback(&hostname);
+            } else {
+                self.tunnel_fallback_counts.lock().remove(&hostname);
+                if strat == Strategy::Direct {
+                    self.direct_hosts.lock().insert(hostname.clone());
+                } else {
+                    self.frag_roots.lock().insert(root.clone());
+                    self.root_frag_strategy.lock().insert(root.clone(), strat);
+                }
+                let persist = strat != Strategy::Direct
+                    && (force_frag || self.doh_hosts.lock().contains(&hostname));
+                self.strategies.set(&hostname, strat, persist);
+            }
+            (u, resp, strat)
         };
 
         let first_resp_len = first_resp.len();
@@ -868,6 +948,13 @@ async fn read_http_head_buffered(stream: &mut TcpStream) -> io::Result<(Vec<u8>,
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "request header timeout"))?
 }
 
+/// Computes the adaptive speculative-tunnel stagger delay from observed TCP connect RTT.
+/// Fast fiber (~30 ms RTT) hedges at 1.1 s; slower campus/mobile (~350 ms RTT) waits up to 1.7 s
+/// so normal slow sites finish cleanly via DIRECT/DPI without false tunnel switches.
+fn compute_hedge_delay(connect_rtt: Duration) -> Duration {
+    Duration::from_millis((connect_rtt.as_millis() as u64 * 4).clamp(1100, 1700))
+}
+
 fn root_domain(host: &str) -> String {
     let parts: Vec<&str> = host.split('.').collect();
     if parts.len() >= 2 {
@@ -916,6 +1003,13 @@ mod tests {
         ));
         assert!(domain_matches_static("rr1---sn.googlevideo.com", STRICT_DIRECT_DOMAINS));
         assert!(!domain_matches_static("discord.com", STRICT_DIRECT_DOMAINS));
+    }
+
+    #[test]
+    fn adaptive_hedge_delay_stays_within_safe_bounds() {
+        assert_eq!(compute_hedge_delay(Duration::from_millis(25)), Duration::from_millis(1100));
+        assert_eq!(compute_hedge_delay(Duration::from_millis(350)), Duration::from_millis(1400));
+        assert_eq!(compute_hedge_delay(Duration::from_millis(900)), Duration::from_millis(1700));
     }
 
     #[test]
