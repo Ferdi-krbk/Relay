@@ -137,32 +137,15 @@ impl ProxyServer {
         self.note_tunnel_fallback_at(hostname, Instant::now());
     }
 
-    fn note_tunnel_fallback_at(&self, hostname: &str, now: Instant) {
-        // Never lock an already-proven DIRECT host into permanent tunnel mode due to transient load spikes.
+    fn note_tunnel_fallback_at(&self, hostname: &str, _now: Instant) {
+        // Never lock an already-proven DIRECT host (e.g. fafda.to under heavy download load) into tunnel mode.
         if self.direct_hosts.lock().contains(hostname) {
             return;
         }
-        let count = {
-            let mut map = self.tunnel_fallback_counts.lock();
-            match map.get_mut(hostname) {
-                Some((cnt, last_at)) => {
-                    // Coalesce parallel burst timeouts (e.g. download manager opening 16 connections at once).
-                    if now.saturating_duration_since(*last_at) >= Duration::from_secs(5) {
-                        *cnt += 1;
-                        *last_at = now;
-                    }
-                    *cnt
-                }
-                None => {
-                    map.insert(hostname.to_string(), (1, now));
-                    1
-                }
-            }
-        };
-        if count >= 3 {
-            self.tunnel_hosts.lock().insert(hostname.to_string());
-            self.strategies.set(hostname, Strategy::Tunnel, false);
-        }
+        // For a host that has NEVER succeeded DIRECT in this session, promote immediately into
+        // session-only tunnel_hosts so the 2nd request / F5 skips the hedge delay and opens at raw tunnel RTT.
+        self.tunnel_hosts.lock().insert(hostname.to_string());
+        self.strategies.set(hostname, Strategy::Tunnel, false);
     }
 
     pub fn on_network_change(&self) {
@@ -535,10 +518,12 @@ impl ProxyServer {
         let is_strict_direct = domain_matches_static(&hostname, STRICT_DIRECT_DOMAINS);
         let is_known_direct =
             cached == Some(Strategy::Direct) || self.direct_hosts.lock().contains(&hostname);
-        let connect_timeout = if tunnel_available && !is_strict_direct && !is_known_direct {
-            Duration::from_millis(1800)
-        } else {
+        let connect_timeout = if is_strict_direct || !tunnel_available {
             Duration::from_secs(6)
+        } else if is_known_direct {
+            Duration::from_millis(3200)
+        } else {
+            Duration::from_millis(1800)
         };
 
         let mut via_tunnel = false;
@@ -645,10 +630,12 @@ impl ProxyServer {
         }
 
         let tunnel_now = self.tunnel_ready.load(Ordering::Relaxed);
-        let hello_timeout = if tunnel_now && !is_strict_direct && !is_known_direct {
-            Duration::from_millis((connect_rtt.as_millis() as u64 * 8).clamp(1000, 2200))
-        } else {
+        let hello_timeout = if is_strict_direct || !tunnel_now {
             Duration::from_secs(5)
+        } else if is_known_direct {
+            Duration::from_millis(3200)
+        } else {
+            Duration::from_millis((connect_rtt.as_millis() as u64 * 8).clamp(1000, 2200))
         };
 
         let (final_upstream, first_resp, used_strategy) = if via_tunnel {
@@ -695,6 +682,10 @@ impl ProxyServer {
                 let handshake_res = if let Some(cached_strat) = cached.filter(|&s| s != Strategy::Tunnel) {
                     match exchange_hello(upstream, &hello, &hostname, delay, cached_strat, hello_timeout).await {
                         Ok((u, resp)) => Ok((u, resp, cached_strat)),
+                        Err(e) if is_known_direct && tunnel_now && !is_strict_direct => {
+                            // Avoid stacking 3x sequential timeouts (5s + 6s + 5s = 17s) on a stalled direct host.
+                            Err(e)
+                        }
                         Err(_) => {
                             self.strategies.invalidate(&hostname);
                             match open_upstream(&target_host, port, connect_timeout).await {
@@ -744,7 +735,7 @@ impl ProxyServer {
                 match handshake_res {
                     Ok((u, resp, strat)) => Ok((u, resp, strat, local_resolved_ip)),
                     Err(first_err) => {
-                        if local_resolved_ip.is_none() && self.resolver.is_enabled() {
+                        if !is_known_direct && local_resolved_ip.is_none() && self.resolver.is_enabled() {
                             if let Some(ip) = self.resolver.resolve(&hostname).await {
                                 let ip_s = ip.to_string();
                                 if let Ok(fresh) = open_upstream(&ip_s, port, connect_timeout).await {
@@ -969,20 +960,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tunnel_promotion_requires_three_spaced_fallbacks_and_never_locks_direct_hosts() {
+    fn tunnel_promotion_learns_unseen_blocked_hosts_immediately_and_never_locks_direct_hosts() {
         let srv = ProxyServer::new(&AppConfig::default(), false);
         let t0 = Instant::now();
 
-        // Parallel burst of 5 timeouts in the same second counts as only 1 failure
-        for _ in 0..5 {
-            srv.note_tunnel_fallback_at("cdn.example.org", t0);
-        }
-        assert!(!srv.tunnel_hosts.lock().contains("cdn.example.org"));
-
-        // 2nd and 3rd spaced failures (>= 5s apart) promote to tunnel
-        srv.note_tunnel_fallback_at("cdn.example.org", t0 + Duration::from_secs(6));
-        assert!(!srv.tunnel_hosts.lock().contains("cdn.example.org"));
-        srv.note_tunnel_fallback_at("cdn.example.org", t0 + Duration::from_secs(12));
+        // An unseen host that never succeeded DIRECT promotes on first tunnel fallback
+        // so repeat requests (e.g. F5) skip the hedge wait and open at raw tunnel RTT.
+        srv.note_tunnel_fallback_at("cdn.example.org", t0);
         assert!(srv.tunnel_hosts.lock().contains("cdn.example.org"));
         assert_eq!(srv.strategies.get("cdn.example.org"), Some(Strategy::Tunnel));
 
@@ -990,7 +974,6 @@ mod tests {
         srv.direct_hosts.lock().insert("fafda.to".to_string());
         srv.note_tunnel_fallback_at("fafda.to", t0);
         srv.note_tunnel_fallback_at("fafda.to", t0 + Duration::from_secs(6));
-        srv.note_tunnel_fallback_at("fafda.to", t0 + Duration::from_secs(12));
         assert!(!srv.tunnel_hosts.lock().contains("fafda.to"));
     }
 
