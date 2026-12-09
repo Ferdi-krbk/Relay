@@ -138,15 +138,19 @@ impl ProxyServer {
     }
 
     fn note_tunnel_fallback_at(&self, hostname: &str, now: Instant) {
-        // Never lock an already-proven DIRECT host (e.g. fafda.to under heavy download load) into tunnel mode.
-        if self.direct_hosts.lock().contains(hostname) {
-            return;
-        }
+        let is_direct = self.direct_hosts.lock().contains(hostname);
         let root = root_domain(hostname);
-        // If this root domain already works via TCP/TLS fragment on this network (e.g. roblox.com on Eduroam),
-        // require 2 spaced failures (>= 5s apart) before locking a subdomain into tunnel_hosts so a single slow
-        // handshake never traps a working TCP host inside a throttled UDP tunnel.
-        if self.frag_roots.lock().contains(&root) {
+        // For already-proven DIRECT hosts (e.g. fafda.to under heavy download load), require 3 spaced
+        // failures (>= 5s apart, with no intervening DIRECT success) before evicting to tunnel_hosts.
+        // For subdomains under a root that already works via TCP/TLS fragment, require 2 spaced failures.
+        let required = if is_direct {
+            3
+        } else if self.frag_roots.lock().contains(&root) {
+            2
+        } else {
+            1
+        };
+        if required > 1 {
             let count = {
                 let mut map = self.tunnel_fallback_counts.lock();
                 match map.get_mut(hostname) {
@@ -163,12 +167,13 @@ impl ProxyServer {
                     }
                 }
             };
-            if count < 2 {
+            if count < required {
                 return;
             }
+            if is_direct {
+                self.direct_hosts.lock().remove(hostname);
+            }
         }
-        // For a host whose root hasn't worked via DIRECT or TCP/TLS fragment, promote immediately into
-        // session-only tunnel_hosts so repeat requests skip the hedge delay and open at raw tunnel RTT.
         self.tunnel_hosts.lock().insert(hostname.to_string());
         self.strategies.set(hostname, Strategy::Tunnel, false);
     }
@@ -935,7 +940,11 @@ impl ProxyServer {
             } else {
                 self.tunnel_fallback_counts.lock().remove(&hostname);
                 if strat == Strategy::Direct {
-                    self.direct_hosts.lock().insert(hostname.clone());
+                    // Only mark genuinely fast DIRECT hosts (< 1200 ms) so slow/borderline-blocked
+                    // campus hosts (e.g. 2500 ms fluke) don't get stuck in direct_hosts.
+                    if (pre_hello_elapsed + tls_started.elapsed()) < Duration::from_millis(1200) {
+                        self.direct_hosts.lock().insert(hostname.clone());
+                    }
                 } else {
                     self.frag_roots.lock().insert(root.clone());
                     self.root_frag_strategy.lock().insert(root.clone(), strat);
@@ -1046,11 +1055,21 @@ mod tests {
         assert!(srv.tunnel_hosts.lock().contains("cdn.example.org"));
         assert_eq!(srv.strategies.get("cdn.example.org"), Some(Strategy::Tunnel));
 
-        // A host already proven DIRECT is NEVER locked into tunnel_hosts
+        // A host already proven DIRECT resists parallel burst timeouts (e.g. 5 simultaneous download segments)
         srv.direct_hosts.lock().insert("fafda.to".to_string());
-        srv.note_tunnel_fallback_at("fafda.to", t0);
+        for _ in 0..5 {
+            srv.note_tunnel_fallback_at("fafda.to", t0);
+        }
+        assert!(!srv.tunnel_hosts.lock().contains("fafda.to"));
+        assert!(srv.direct_hosts.lock().contains("fafda.to"));
+
+        // But if DIRECT genuinely keeps failing 3 separate times (>= 5s apart) with zero DIRECT successes,
+        // it cleanly evicts from direct_hosts and promotes to tunnel_hosts.
         srv.note_tunnel_fallback_at("fafda.to", t0 + Duration::from_secs(6));
         assert!(!srv.tunnel_hosts.lock().contains("fafda.to"));
+        srv.note_tunnel_fallback_at("fafda.to", t0 + Duration::from_secs(12));
+        assert!(srv.tunnel_hosts.lock().contains("fafda.to"));
+        assert!(!srv.direct_hosts.lock().contains("fafda.to"));
     }
 
     #[test]
