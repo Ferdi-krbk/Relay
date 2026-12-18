@@ -271,7 +271,9 @@ impl ProxyServer {
         let Some(t) = &self.tunnel else {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "tunnel disabled"));
         };
-        if !self.tunnel_ready.load(Ordering::Relaxed) && !t.is_port_ready() {
+        if self.tunnel_restarting.load(Ordering::Acquire)
+            || (!self.tunnel_ready.load(Ordering::Relaxed) && !t.is_port_ready())
+        {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "tunnel not ready"));
         }
         let target = if self.resolver.is_enabled() {
@@ -285,28 +287,37 @@ impl ProxyServer {
         };
         match open_socks5_upstream(t.host(), t.port(), &target, port, Duration::from_millis(3500)).await {
             Ok(s) => {
-                self.tunnel_failures.store(0, Ordering::Relaxed);
+                // Do NOT reset tunnel_failures here: usque can accept SOCKS5 locally while its
+                // underlying MASQUE/UDP tunnel is dead (0 bytes on TLS ServerHello).
                 Ok(s)
             }
             Err(e) => {
-                let fails = self.tunnel_failures.fetch_add(1, Ordering::Relaxed) + 1;
-                if (fails >= 5 || !t.is_alive())
-                    && !self.tunnel_restarting.swap(true, Ordering::AcqRel)
-                {
-                    let srv = self.clone();
-                    let t_clone = t.clone();
-                    srv.tunnel_ready.store(false, Ordering::Relaxed);
-                    srv.telemetry.set_tunnel_ready(false);
-                    tokio::task::spawn_blocking(move || {
-                        let ok = t_clone.start();
-                        srv.tunnel_ready.store(ok, Ordering::Relaxed);
-                        srv.telemetry.set_tunnel_ready(ok);
-                        srv.tunnel_failures.store(0, Ordering::Relaxed);
-                        srv.tunnel_restarting.store(false, Ordering::Release);
-                    });
-                }
+                self.record_tunnel_failure(t);
                 Err(e)
             }
+        }
+    }
+
+    fn record_tunnel_failure(self: &Arc<Self>, t: &Arc<MasqueTunnel>) {
+        let fails = self.tunnel_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if (fails >= 3 || !t.is_alive())
+            && !self.tunnel_restarting.swap(true, Ordering::AcqRel)
+        {
+            let srv = self.clone();
+            let t_clone = t.clone();
+            srv.tunnel_ready.store(false, Ordering::Relaxed);
+            srv.telemetry.set_tunnel_ready(false);
+            srv.tunnel_hosts.lock().clear();
+            tokio::task::spawn_blocking(move || {
+                // Force stop first: MasqueTunnel::start() short-circuits if the local SOCKS5 port
+                // is still listening, which happens when usque's upstream MASQUE session is dead.
+                t_clone.stop();
+                let ok = t_clone.start();
+                srv.tunnel_ready.store(ok, Ordering::Relaxed);
+                srv.telemetry.set_tunnel_ready(ok);
+                srv.tunnel_failures.store(0, Ordering::Relaxed);
+                srv.tunnel_restarting.store(false, Ordering::Release);
+            });
         }
     }
 
@@ -675,14 +686,20 @@ impl ProxyServer {
                 &hostname,
                 Duration::ZERO,
                 Strategy::Tunnel,
-                Duration::from_millis(4500),
+                Duration::from_millis(2200),
             )
             .await
             {
-                Ok((u, resp)) => (u, resp, Strategy::Tunnel),
+                Ok((u, resp)) => {
+                    self.tunnel_failures.store(0, Ordering::Relaxed);
+                    (u, resp, Strategy::Tunnel)
+                }
                 Err(_) => {
-                    // Tunnel stalled (e.g. campus firewall throttling UDP/MASQUE): evict from tunnel_hosts
-                    // and fall back to DoH + TCP fragment instead of hanging on a dead tunnel.
+                    // Tunnel stalled (e.g. usque MASQUE/UDP dropped while local SOCKS5 still accepts):
+                    // count toward dead-tunnel circuit breaker, evict host, and fall back to DoH + TCP immediately.
+                    if let Some(t) = &self.tunnel {
+                        self.record_tunnel_failure(t);
+                    }
                     self.tunnel_hosts.lock().remove(&hostname);
                     self.strategies.invalidate(&hostname);
                     let mut fallback_target = hostname.clone();
@@ -859,7 +876,7 @@ impl ProxyServer {
                         _ = early_tunnel_rx.notified() => {}
                     }
                     let tun = self.open_tunnel(&hostname, port).await?;
-                    exchange_hello(
+                    let res = exchange_hello(
                         tun,
                         &hello,
                         &hostname,
@@ -867,7 +884,15 @@ impl ProxyServer {
                         Strategy::Tunnel,
                         Duration::from_millis(7500),
                     )
-                    .await
+                    .await;
+                    if let Some(t) = &self.tunnel {
+                        if res.is_ok() {
+                            self.tunnel_failures.store(0, Ordering::Relaxed);
+                        } else {
+                            self.record_tunnel_failure(t);
+                        }
+                    }
+                    res
                 }
             };
 
