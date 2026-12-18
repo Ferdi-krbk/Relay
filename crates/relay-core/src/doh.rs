@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+use tokio::task::JoinSet;
 
 /// Direct-IP DoH endpoints (zero bootstrap DNS dependency).
 const DOH_ENDPOINTS: &[(&str, &str)] = &[
@@ -18,6 +19,9 @@ const POSITIVE_TTL: Duration = Duration::from_secs(300);
 const NEGATIVE_TTL: Duration = Duration::from_secs(20);
 const CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
 const CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(45);
+/// If the fastest healthy DoH endpoint does not respond within this delay, hedge the next one.
+/// Keeps healthy lookups at 1 request (zero spam) while avoiding 2.2s stalls on degraded peers.
+const HEDGE_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Deserialize)]
 struct DohResponse {
@@ -45,6 +49,7 @@ struct CacheEntry {
 struct EndpointHealth {
     consecutive_failures: u32,
     open_until: Option<Instant>,
+    ewma_ms: Option<u64>,
 }
 
 pub struct DohResolver {
@@ -114,6 +119,7 @@ impl DohResolver {
         for h in self.health.lock().iter_mut() {
             h.consecutive_failures = 0;
             h.open_until = None;
+            h.ewma_ms = None;
         }
     }
 
@@ -195,96 +201,183 @@ impl DohResolver {
         None
     }
 
+    /// Returns healthy endpoint indices ordered by lowest EWMA RTT (unmeasured = 100 ms).
+    /// Falls back to all endpoints if every circuit breaker is currently open.
+    fn ordered_healthy_endpoints(&self) -> Vec<usize> {
+        let now = Instant::now();
+        let mut h = self.health.lock();
+        let mut healthy: Vec<(usize, u64)> = Vec::with_capacity(DOH_ENDPOINTS.len());
+        for (idx, entry) in h.iter_mut().enumerate() {
+            if let Some(until) = entry.open_until {
+                if now < until {
+                    continue;
+                }
+                entry.open_until = None;
+                entry.consecutive_failures = 0;
+            }
+            healthy.push((idx, entry.ewma_ms.unwrap_or(100)));
+        }
+        if healthy.is_empty() {
+            return (0..DOH_ENDPOINTS.len()).collect();
+        }
+        healthy.sort_by_key(|&(idx, rtt)| (rtt, idx));
+        healthy.into_iter().map(|(idx, _)| idx).collect()
+    }
+
     async fn query_with_failover(&self, host: &str) -> Vec<IpAddr> {
         let use_v6 = self.ipv6_enabled.load(Ordering::Relaxed);
-        for (idx, (base_url, _name)) in DOH_ENDPOINTS.iter().enumerate() {
-            if self.is_circuit_open(idx) {
-                continue;
-            }
-            if idx > 0 {
-                self.fallbacks.fetch_add(1, Ordering::Relaxed);
-            }
-            // Fast path: query A first (IPv4 is preferred for DPI fragmentation);
-            // only fall back to AAAA if A returns empty so we never wait on slower AAAA RTT.
-            match self.query_single(base_url, host, "A").await {
-                Ok(v4) if !v4.is_empty() => {
-                    self.record_success(idx);
-                    self.hits.fetch_add(1, Ordering::Relaxed);
-                    return v4;
-                }
-                Ok(_) if use_v6 => {
-                    if let Ok(v6) = self.query_single(base_url, host, "AAAA").await {
-                        if !v6.is_empty() {
-                            self.record_success(idx);
-                            self.hits.fetch_add(1, Ordering::Relaxed);
-                            return v6;
+        let order = self.ordered_healthy_endpoints();
+        if order.is_empty() {
+            return Vec::new();
+        }
+
+        let started_all = Instant::now();
+        let mut join_set: JoinSet<(usize, u64, Result<Vec<IpAddr>, reqwest::Error>)> = JoinSet::new();
+        let mut next_pos = 0usize;
+
+        let spawn_next = |pos: usize,
+                          set: &mut JoinSet<(usize, u64, Result<Vec<IpAddr>, reqwest::Error>)>| {
+            let idx = order[pos];
+            let base_url = DOH_ENDPOINTS[idx].0;
+            let client = self.client.clone();
+            let host_owned = host.to_string();
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let res = query_endpoint(&client, base_url, &host_owned, use_v6).await;
+                let elapsed_ms = t0.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                (idx, elapsed_ms, res)
+            });
+        };
+
+        // Launch fastest healthy endpoint immediately.
+        spawn_next(next_pos, &mut join_set);
+        next_pos += 1;
+
+        let hedge_sleep = tokio::time::sleep(HEDGE_DELAY);
+        tokio::pin!(hedge_sleep);
+
+        while next_pos < order.len() || !join_set.is_empty() {
+            tokio::select! {
+                res = join_set.join_next(), if !join_set.is_empty() => {
+                    match res {
+                        Some(Ok((idx, elapsed_ms, Ok(ips)))) => {
+                            self.record_success(idx, elapsed_ms);
+                            if idx != order[0] {
+                                // Nudge the bypassed leader's RTT so subsequent queries prefer the faster winner.
+                                let total_ms = started_all.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                                self.note_slow(order[0], total_ms);
+                            }
+                            if !ips.is_empty() {
+                                self.hits.fetch_add(1, Ordering::Relaxed);
+                            }
+                            join_set.abort_all();
+                            return ips;
                         }
+                        Some(Ok((idx, _, Err(_)))) => {
+                            self.record_failure(idx);
+                            if next_pos < order.len() {
+                                self.fallbacks.fetch_add(1, Ordering::Relaxed);
+                                spawn_next(next_pos, &mut join_set);
+                                next_pos += 1;
+                                hedge_sleep.as_mut().reset(tokio::time::Instant::now() + HEDGE_DELAY);
+                            }
+                        }
+                        Some(Err(_)) => {}
+                        None => break,
                     }
-                    self.record_success(idx);
-                    return Vec::new();
                 }
-                Ok(_) => {
-                    self.record_success(idx);
-                    return Vec::new();
-                }
-                Err(_) => {
-                    self.record_failure(idx);
+                _ = &mut hedge_sleep, if next_pos < order.len() => {
+                    self.fallbacks.fetch_add(1, Ordering::Relaxed);
+                    spawn_next(next_pos, &mut join_set);
+                    next_pos += 1;
+                    hedge_sleep.as_mut().reset(tokio::time::Instant::now() + HEDGE_DELAY);
                 }
             }
         }
         Vec::new()
     }
 
-    async fn query_single(&self, base_url: &str, host: &str, qtype: &str) -> Result<Vec<IpAddr>, reqwest::Error> {
-        let resp = self
-            .client
-            .get(base_url)
-            .header("accept", "application/dns-json")
-            .query(&[("name", host), ("type", qtype)])
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<DohResponse>()
-            .await?;
-
-        if resp.status != 0 {
-            return Ok(Vec::new());
-        }
-        let wanted_type: u16 = if qtype == "AAAA" { 28 } else { 1 };
-        let ips = resp
-            .answer
-            .into_iter()
-            .filter(|a| a.rtype == wanted_type)
-            .filter_map(|a| a.data.parse::<IpAddr>().ok())
-            .collect();
-        Ok(ips)
+    fn record_success(&self, idx: usize, elapsed_ms: u64) {
+        let mut h = self.health.lock();
+        let entry = &mut h[idx];
+        entry.consecutive_failures = 0;
+        entry.open_until = None;
+        entry.ewma_ms = Some(match entry.ewma_ms {
+            Some(prev) => (prev * 3 + elapsed_ms) / 4,
+            None => elapsed_ms,
+        });
     }
 
-    fn is_circuit_open(&self, idx: usize) -> bool {
+    fn note_slow(&self, idx: usize, observed_ms: u64) {
         let mut h = self.health.lock();
-        if let Some(until) = h[idx].open_until {
-            if Instant::now() < until {
-                return true;
-            }
-            h[idx].open_until = None;
-            h[idx].consecutive_failures = 0;
-        }
-        false
-    }
-
-    fn record_success(&self, idx: usize) {
-        let mut h = self.health.lock();
-        h[idx].consecutive_failures = 0;
-        h[idx].open_until = None;
+        let entry = &mut h[idx];
+        let floor = observed_ms.max(HEDGE_DELAY.as_millis() as u64);
+        entry.ewma_ms = Some(match entry.ewma_ms {
+            Some(prev) => prev.max(floor),
+            None => floor,
+        });
     }
 
     fn record_failure(&self, idx: usize) {
         let mut h = self.health.lock();
-        h[idx].consecutive_failures += 1;
-        if h[idx].consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD {
-            h[idx].open_until = Some(Instant::now() + CIRCUIT_BREAKER_COOLDOWN);
+        let entry = &mut h[idx];
+        entry.consecutive_failures += 1;
+        entry.ewma_ms = Some(match entry.ewma_ms {
+            Some(prev) => (prev + 1000).min(4000),
+            None => 1500,
+        });
+        if entry.consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD {
+            entry.open_until = Some(Instant::now() + CIRCUIT_BREAKER_COOLDOWN);
         }
     }
+}
+
+async fn query_endpoint(
+    client: &reqwest::Client,
+    base_url: &str,
+    host: &str,
+    use_v6: bool,
+) -> Result<Vec<IpAddr>, reqwest::Error> {
+    // Fast path: query A first (IPv4 is preferred for DPI fragmentation);
+    // only fall back to AAAA if A returns empty so we never wait on slower AAAA RTT.
+    let v4 = query_single(client, base_url, host, "A").await?;
+    if !v4.is_empty() {
+        return Ok(v4);
+    }
+    if use_v6 {
+        let v6 = query_single(client, base_url, host, "AAAA").await?;
+        return Ok(v6);
+    }
+    Ok(Vec::new())
+}
+
+async fn query_single(
+    client: &reqwest::Client,
+    base_url: &str,
+    host: &str,
+    qtype: &str,
+) -> Result<Vec<IpAddr>, reqwest::Error> {
+    let resp = client
+        .get(base_url)
+        .header("accept", "application/dns-json")
+        .query(&[("name", host), ("type", qtype)])
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<DohResponse>()
+        .await?;
+
+    if resp.status != 0 {
+        return Ok(Vec::new());
+    }
+    let wanted_type: u16 = if qtype == "AAAA" { 28 } else { 1 };
+    let ips = resp
+        .answer
+        .into_iter()
+        .filter(|a| a.rtype == wanted_type)
+        .filter_map(|a| a.data.parse::<IpAddr>().ok())
+        .collect();
+    Ok(ips)
 }
 
 #[cfg(test)]
@@ -297,5 +390,21 @@ mod tests {
         let r = DohResolver::new(true, true);
         let ip = r.resolve("1.1.1.1").await;
         assert_eq!(ip, Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+    }
+
+    #[test]
+    fn ewma_ordering_demotes_slow_or_failed_endpoint() {
+        let r = DohResolver::new(true, false);
+        assert_eq!(r.ordered_healthy_endpoints(), vec![0, 1, 2]);
+        // Endpoint 0 stalls and gets hedged out by endpoint 1 (35ms).
+        r.note_slow(0, 320);
+        r.record_success(1, 35);
+        assert_eq!(r.ordered_healthy_endpoints(), vec![1, 2, 0]);
+        // Endpoint 1 fails once -> demoted below 2 (unmeasured 100ms) and 0 (320ms).
+        r.record_failure(1);
+        assert_eq!(r.ordered_healthy_endpoints()[0], 2);
+        // flush resets EWMA scores back to default order.
+        r.flush();
+        assert_eq!(r.ordered_healthy_endpoints(), vec![0, 1, 2]);
     }
 }

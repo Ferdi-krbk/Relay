@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-const BRIDGE_BUF_SIZE: usize = 128 * 1024;
+const BRIDGE_BUF_SIZE: usize = 256 * 1024;
+const LOOPBACK_SOCK_BUF: usize = 2 * 1024 * 1024;
 
 struct CachedIfIndex {
     index: Option<u32>,
@@ -110,7 +111,9 @@ fn query_win32_default_interface() -> (Option<u32>, Option<String>) {
     }
 }
 
-/// Applies TCP_NODELAY and TCP keepalive (15s idle, 5s interval) without clamping Windows Auto-Tuning buffers.
+/// Applies TCP_NODELAY and TCP keepalive (15s idle, 5s interval) without clamping Windows Auto-Tuning buffers
+/// on WAN upstream sockets. Enlarges SO_SNDBUF/SO_RCVBUF on local loopback sockets (default 64 KB on Windows)
+/// to avoid backpressure stalls on high-throughput (>300 Mbps) downloads.
 pub fn tune_tcp_stream(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
     let sock_ref = socket2::SockRef::from(stream);
@@ -118,6 +121,10 @@ pub fn tune_tcp_stream(stream: &TcpStream) {
         .with_time(Duration::from_secs(15))
         .with_interval(Duration::from_secs(5));
     let _ = sock_ref.set_tcp_keepalive(&ka);
+    if stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false) {
+        let _ = sock_ref.set_send_buffer_size(LOOPBACK_SOCK_BUF);
+        let _ = sock_ref.set_recv_buffer_size(LOOPBACK_SOCK_BUF);
+    }
 }
 
 /// Binds an outbound IPv4 socket to the physical NIC via `IP_UNICAST_IF` on Windows so it never loops into Wintun.
